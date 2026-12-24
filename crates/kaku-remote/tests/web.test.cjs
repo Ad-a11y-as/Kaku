@@ -134,6 +134,172 @@ test('only authoritative output is visible, including secret and offline input',
   assert.deepEqual(errors, []);
 });
 
+// The translate buffer: text in any language, sent in English.
+const sentOf = (p, ...types) => p.evaluate(types => messages.filter(m => types.includes(m.type)), types);
+const lastSent = (p, type) => p.evaluate(type => messages.filter(m => m.type === type).at(-1), type);
+const reply = (p, msg) => p.evaluate(msg => probe.handle(msg), msg);
+async function translatePage(t, options = {}, agent = { program: 'claude', topic: 'Fix tests', topic_on_screen: false }) {
+  const opened = await page(t, '#t=fixture', { platform: 'MacIntel', ...options });
+  await screen(opened.p, '> ');
+  await opened.p.evaluate(agent => {
+    probe.handle({ type: 'config', translate: true });
+    probe.handle({ type: 'tabs', tabs: [{ tab_id: 1, pane_id: 1, panes: [], title: 'one', active: true, ...(agent && { agent }) }, { tab_id: 2, pane_id: 2, panes: [], title: 'two' }] });
+    probe.term.focus();
+    messages.length = 0;
+  }, agent);
+  return opened;
+}
+const source = p => p.locator('#translate [data-field="source"]');
+const english = p => p.locator('#translate [data-field="english"]');
+const status = p => p.locator('#translate .status');
+const VARIANTS = [
+  { text: 'Find out why this test fails.', phrase: 'find out why', note: '查明原因' },
+  { text: 'Track down this test failure.', phrase: '', note: '' },
+];
+
+test('translate buffer sends only the confirmed English, to the pane it was opened for', async t => {
+  const { p, errors } = await translatePage(t);
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.insertText('查一下测试为什么失败');
+  assert.equal(await p.locator('#translate [data-tag="source"]').innerText(), 'ZH');
+  await p.keyboard.press('Enter');
+  const asked = await lastSent(p, 'translate');
+  assert.deepEqual({ ...asked, id: 0 }, { type: 'translate', id: 0, pane_id: 1, text: '查一下测试为什么失败' });
+  // An answer to some other request changes nothing.
+  await reply(p, { type: 'translated', id: asked.id + 7, variants: VARIANTS });
+  assert.equal(await english(p).isVisible(), false);
+  await reply(p, { type: 'translated', id: asked.id, variants: VARIANTS });
+  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
+  assert.match(await p.locator('#translate .note').innerText(), /find out why\s*查明原因/);
+  await p.keyboard.type(' Thanks');
+  await p.keyboard.press('Tab');
+  assert.equal(await english(p).inputValue(), VARIANTS[1].text);
+  await p.keyboard.press('Tab');
+  assert.equal(await english(p).inputValue(), VARIANTS[0].text + ' Thanks');
+  await p.keyboard.press('Enter');
+  const sent = await lastSent(p, 'submit');
+  assert.deepEqual({ ...sent, id: 0 }, { type: 'submit', id: 0, pane_id: 1, text: VARIANTS[0].text + ' Thanks' });
+  // It stays until Kaku has it, and a second Enter does not send it twice.
+  await p.keyboard.press('Enter');
+  assert.equal((await sentOf(p, 'submit')).length, 1);
+  assert.equal(await english(p).isVisible(), true);
+  await reply(p, { type: 'submitted', id: sent.id });
+  assert.equal(await p.locator('#translate .box').isVisible(), false);
+  await p.keyboard.type('y');
+  assert.deepEqual(await sentOf(p, 'text', 'key', 'paste'), [{ type: 'text', data: 'y' }]);
+  await p.keyboard.press('Meta+e');
+  assert.equal(await source(p).inputValue(), '');
+  assert.deepEqual(errors, []);
+});
+
+test('translate buffer takes input method text for an agent once it was opened there', async t => {
+  const { p, errors } = await translatePage(t);
+  const commit = async text => { await p.evaluate(text => probe.term.input(text), text); };
+  await commit('修');
+  assert.deepEqual(await sentOf(p, 'text'), [{ type: 'text', data: '修' }]);
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.press('Escape');
+  await commit('y'); await commit('é');
+  assert.equal((await sentOf(p, 'text')).length, 3);
+  await commit('修复');
+  assert.equal((await sentOf(p, 'text')).length, 3);
+  assert.equal(await source(p).inputValue(), '修复');
+  // Another pane was never opened; the draft waits in this one.
+  await p.evaluate(() => probe.attach({ tab_id: 2, pane_id: 2 }, true));
+  assert.equal(await p.locator('#translate .box').isVisible(), false);
+  await commit('直');
+  assert.equal((await sentOf(p, 'text')).length, 4);
+  await p.evaluate(() => probe.attach({ tab_id: 1, pane_id: 1 }, true));
+  await p.keyboard.press('Meta+e');
+  assert.equal(await source(p).inputValue(), '修复');
+  // Cmd+E with the buffer open turns it off for the pane.
+  await p.keyboard.press('Meta+e');
+  await commit('好');
+  assert.equal((await sentOf(p, 'text')).length, 5);
+  assert.deepEqual(errors, []);
+});
+
+test('translate buffer leaves shells alone and is absent on a Mac that cannot translate', async t => {
+  const { p } = await translatePage(t, {}, null);
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.press('Escape');
+  await p.evaluate(() => probe.term.input('修复'));
+  assert.deepEqual(await sentOf(p, 'text'), [{ type: 'text', data: '修复' }]);
+  await reply(p, { type: 'config' });
+  await p.keyboard.press('Meta+e');
+  assert.equal(await p.locator('#translate .box').isVisible(), false);
+});
+
+test('translate buffer keeps the text when a translation, a send or the link fails', async t => {
+  const { p, errors } = await translatePage(t);
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.insertText('直して');
+  await p.keyboard.press('Enter');
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: [], error: 'No model is set up' });
+  assert.equal(await status(p).innerText(), 'No model is set up. Nothing was sent');
+  assert.equal(await source(p).inputValue(), '直して');
+  // Editing while a request runs makes its answer stale.
+  await p.keyboard.press('Enter');
+  const stale = await lastSent(p, 'translate');
+  await p.keyboard.insertText('ね');
+  await reply(p, { type: 'translated', id: stale.id, variants: VARIANTS });
+  assert.equal(await english(p).isVisible(), false);
+  await p.keyboard.press('Enter');
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: VARIANTS });
+  await p.keyboard.press('Enter');
+  await reply(p, { type: 'submitted', id: (await lastSent(p, 'submit')).id, error: 'The program is asking for a password' });
+  assert.match(await status(p).innerText(), /password\. Nothing was sent/);
+  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
+  await p.keyboard.press('Enter');
+  await p.evaluate(() => connections.at(-1).close(1006));
+  assert.match(await status(p).innerText(), /Check the terminal before sending again/);
+  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
+  assert.deepEqual(errors, []);
+});
+
+test('translate buffer sends commands and originals untranslated, and keeps composing keys', async t => {
+  const { p } = await translatePage(t);
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.type('/help');
+  await p.keyboard.press('Enter');
+  const command = await lastSent(p, 'submit');
+  assert.equal(command.text, '/help');
+  await reply(p, { type: 'submitted', id: command.id });
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.type('a');
+  await p.keyboard.press('Shift+Enter');
+  await p.keyboard.type('b');
+  await p.keyboard.press('Meta+Enter');
+  await p.keyboard.type('c');
+  assert.equal(await source(p).inputValue(), 'a\nb\nc');
+  // The Enter that picks an input method's candidate translates nothing.
+  await source(p).evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })));
+  assert.equal((await sentOf(p, 'translate')).length, 0);
+  await p.keyboard.press('Alt+Enter');
+  assert.equal((await lastSent(p, 'submit')).text, 'a\nb\nc');
+  assert.equal((await sentOf(p, 'translate')).length, 0);
+  assert.deepEqual(await sentOf(p, 'text', 'key', 'paste'), []);
+});
+
+test('translate buffer works by touch and stays inside a phone screen', async t => {
+  const { p, errors } = await translatePage(t, { viewport: { width: 375, height: 667 }, hasTouch: true, isMobile: true });
+  await p.locator('#keys button', { hasText: 'Translate' }).tap();
+  assert.equal(await source(p).evaluate(el => document.activeElement === el), true);
+  await p.keyboard.insertText('このテストがなぜ失敗するのか調べて、できるだけ小さい変更で直してください。'.repeat(3));
+  const button = name => p.locator('#translate .actions button', { hasText: name });
+  await button(/^Translate/).tap();
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: VARIANTS });
+  const box = await p.locator('#translate .box').boundingBox();
+  const keys = await p.locator('#keys').boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= 375 && box.y >= 0 && box.y + box.height <= keys.y, JSON.stringify({ box, keys }));
+  await button('Rephrase').tap();
+  assert.equal(await english(p).inputValue(), VARIANTS[1].text);
+  if (process.env.KAKU_TRANSLATE_SHOTS) await p.screenshot({ path: process.env.KAKU_TRANSLATE_SHOTS + '/phone.png' });
+  await button(/^Send↩/).tap();
+  assert.equal((await lastSent(p, 'submit')).text, VARIANTS[1].text);
+  assert.deepEqual(errors, []);
+});
+
 // A Mac for relay tests: its signing key, made here as Kaku makes its own.
 const { webcrypto } = require('node:crypto');
 async function newMac() {

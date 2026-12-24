@@ -125,6 +125,7 @@ mod stats;
 mod tabbar;
 mod termwindow;
 mod thread_util;
+mod translate_input;
 mod uniforms;
 mod update;
 mod utilsprites;

@@ -368,6 +368,25 @@ impl super::TermWindow {
             .map(|entry| (entry, None))
     }
 
+    /// The binding a raw key resolves to, matched in the same order as
+    /// `raw_key_event_impl`.
+    pub(super) fn raw_key_assignment(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        key: &RawKeyEvent,
+    ) -> Option<config::keyassignment::KeyAssignment> {
+        let phys = key.phys_code.map(KeyCode::Physical);
+        let candidates = [
+            phys,
+            Some(KeyCode::RawCode(key.raw_code)),
+            Some(key.key.clone()),
+        ];
+        candidates.iter().flatten().find_map(|code| {
+            self.lookup_key(pane, code, key.modifiers, OnlyKeyBindings::Yes)
+                .map(|(entry, _)| entry.action)
+        })
+    }
+
     fn process_key(
         &mut self,
         pane: &Arc<dyn Pane>,
@@ -569,6 +588,7 @@ impl super::TermWindow {
         // ignore raw-path keybinding processing so text cannot leak into the pane.
         // KeyEvent handling will dispatch to the modal immediately after this.
         if self.get_modal().is_some() {
+            self.translate_input_raw_key(&key);
             return;
         }
 

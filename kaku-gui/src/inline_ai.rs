@@ -138,7 +138,7 @@ fn parse_request(raw: &str) -> Result<(Vec<ApiMessage>, std::time::Duration)> {
     Ok((messages, std::time::Duration::from_secs(timeout_secs)))
 }
 
-fn auth_is_configured(auth_type: &str, api_key: &str) -> bool {
+pub(crate) fn auth_is_configured(auth_type: &str, api_key: &str) -> bool {
     matches!(auth_type, "codex" | "copilot") || !api_key.trim().is_empty()
 }
 

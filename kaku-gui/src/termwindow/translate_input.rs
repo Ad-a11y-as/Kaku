@@ -1,0 +1,1267 @@
+//! Translate Input: a buffer at the bottom of a pane. Text written in any
+//! language is translated to English, shown for review, and only then pasted
+//! into the program and submitted.
+//!
+//! Cmd+E opens it and turns it on for that pane. While it is on and an agent
+//! CLI is in the foreground, starting an input method composition opens it
+//! too. Plain keys always go straight to the program, so agent menus, slash
+//! commands and shortcuts need no special handling here.
+
+use crate::termwindow::box_model::*;
+use crate::termwindow::modal::Modal;
+use crate::termwindow::{TermWindow, TermWindowNotif};
+use crate::translate_input::{self, Language, Variant, MAX_SOURCE_CHARS};
+use crate::utilsprites::RenderMetrics;
+use anyhow::Context;
+use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
+use config::{Dimension, DimensionContext};
+use mux::pane::{Pane, PaneId};
+use mux::Mux;
+use smol::Timer;
+use std::cell::{Ref, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use termwiz::cell::grapheme_column_width;
+use wezterm_dynamic::Value;
+use wezterm_term::color::SrgbaTuple;
+use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
+use window::color::LinearRgba;
+use window::{
+    Clipboard, DeadKeyStatus, Modifiers, PhysKeyCode, Point, RawKeyEvent, Rect, Size, WindowOps,
+};
+
+pub const EVENT_NAME: &str = "kaku-translate-input";
+
+/// Width of the language tag column, in cells.
+const TAG_COLS: usize = 4;
+/// Rows one text field may take before it scrolls around the cursor.
+const MAX_FIELD_ROWS: usize = 6;
+/// Enter follows the paste as its own event, late enough that a program
+/// reading both at once does not take it for part of the pasted text.
+const SUBMIT_DELAY: Duration = Duration::from_millis(60);
+
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Default)]
+struct Editor {
+    text: String,
+    /// In characters, not bytes.
+    cursor: usize,
+    all_selected: bool,
+}
+
+impl Editor {
+    fn new(text: String) -> Self {
+        let cursor = text.chars().count();
+        Self {
+            text,
+            cursor,
+            all_selected: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn byte_idx(&self, idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(idx)
+            .map_or(self.text.len(), |(byte, _)| byte)
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        let range = self.byte_idx(start)..self.byte_idx(end);
+        self.text.replace_range(range, "");
+        self.cursor = start;
+    }
+
+    fn take_selection(&mut self) -> bool {
+        if !std::mem::take(&mut self.all_selected) {
+            return false;
+        }
+        self.text.clear();
+        self.cursor = 0;
+        true
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.take_selection();
+        let at = self.byte_idx(self.cursor);
+        self.text.insert_str(at, text);
+        self.cursor += text.chars().count();
+    }
+
+    fn word_start(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().take(self.cursor).collect();
+        let mut idx = chars.len();
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn line_start(&self) -> usize {
+        let before: Vec<char> = self.text.chars().take(self.cursor).collect();
+        before.iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.text
+            .chars()
+            .skip(self.cursor)
+            .position(|c| c == '\n')
+            .map_or(self.len(), |offset| self.cursor + offset)
+    }
+
+    fn vertical(&self, delta: isize) -> usize {
+        let start = self.line_start();
+        let column = self.cursor - start;
+        let mut probe = Editor {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            all_selected: false,
+        };
+        if delta < 0 {
+            if start == 0 {
+                return 0;
+            }
+            probe.cursor = start - 1;
+        } else {
+            let end = self.line_end();
+            if end == self.len() {
+                return end;
+            }
+            probe.cursor = end + 1;
+        }
+        (probe.line_start() + column).min(probe.line_end())
+    }
+
+    /// Returns None when the key is not an editing key, otherwise whether
+    /// the text changed.
+    fn key(&mut self, key: KeyCode, mods: KeyModifiers) -> Option<bool> {
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+        const CTRL: KeyModifiers = KeyModifiers::CTRL;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const SUPER: KeyModifiers = KeyModifiers::SUPER;
+
+        let delete_to = match (key, mods) {
+            (KeyCode::Backspace, NONE | SHIFT) => Some(self.cursor.saturating_sub(1)),
+            (KeyCode::Backspace, ALT) | (KeyCode::Char('w'), CTRL) => Some(self.word_start()),
+            (KeyCode::Backspace, SUPER) | (KeyCode::Char('u'), CTRL) => Some(self.line_start()),
+            (KeyCode::Delete, NONE) => Some((self.cursor + 1).min(self.len())),
+            (KeyCode::Char('k'), CTRL) => Some(self.line_end()),
+            _ => None,
+        };
+        if let Some(to) = delete_to {
+            if !self.take_selection() {
+                if to == self.cursor {
+                    return Some(false);
+                }
+                self.remove(to.min(self.cursor), to.max(self.cursor));
+            }
+            return Some(true);
+        }
+
+        let selected = self.all_selected;
+        let target = match (key, mods) {
+            (KeyCode::LeftArrow | KeyCode::ApplicationLeftArrow, NONE) if selected => 0,
+            (KeyCode::RightArrow | KeyCode::ApplicationRightArrow, NONE) if selected => self.len(),
+            (KeyCode::LeftArrow | KeyCode::ApplicationLeftArrow, NONE) => {
+                self.cursor.saturating_sub(1)
+            }
+            (KeyCode::RightArrow | KeyCode::ApplicationRightArrow, NONE) => {
+                (self.cursor + 1).min(self.len())
+            }
+            (KeyCode::LeftArrow | KeyCode::ApplicationLeftArrow, ALT) => self.word_start(),
+            (KeyCode::UpArrow | KeyCode::ApplicationUpArrow, NONE) => self.vertical(-1),
+            (KeyCode::DownArrow | KeyCode::ApplicationDownArrow, NONE) => self.vertical(1),
+            (KeyCode::LeftArrow | KeyCode::ApplicationLeftArrow, SUPER)
+            | (KeyCode::Home, NONE)
+            | (KeyCode::Char('a'), CTRL) => self.line_start(),
+            (KeyCode::RightArrow | KeyCode::ApplicationRightArrow, SUPER)
+            | (KeyCode::End, NONE)
+            | (KeyCode::Char('e'), CTRL) => self.line_end(),
+            (KeyCode::Char('a'), SUPER) => {
+                self.all_selected = !self.text.is_empty();
+                self.cursor = self.len();
+                return Some(false);
+            }
+            (KeyCode::Char(c), NONE | SHIFT) if !c.is_control() => {
+                self.insert(&c.to_string());
+                return Some(true);
+            }
+            _ => return None,
+        };
+        self.cursor = target;
+        self.all_selected = false;
+        Some(false)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    Compose,
+    Translating {
+        request: u64,
+    },
+    Review {
+        variants: Vec<Variant>,
+        index: usize,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    None,
+    Translate { request: u64, source: String },
+    Send(String),
+    Close,
+}
+
+#[derive(Debug)]
+struct State {
+    source: Editor,
+    english: Editor,
+    phase: Phase,
+    /// Why the last request or send did not go through.
+    status: Option<String>,
+}
+
+impl State {
+    fn new(draft: String) -> Self {
+        Self {
+            source: Editor::new(draft),
+            english: Editor::default(),
+            phase: Phase::Compose,
+            status: None,
+        }
+    }
+
+    fn editor(&self) -> &Editor {
+        match self.phase {
+            Phase::Review { .. } => &self.english,
+            _ => &self.source,
+        }
+    }
+
+    fn editor_mut(&mut self) -> &mut Editor {
+        match self.phase {
+            Phase::Review { .. } => &mut self.english,
+            _ => &mut self.source,
+        }
+    }
+
+    /// Editing the source while a request runs makes its answer stale.
+    fn source_changed(&mut self) {
+        self.status = None;
+        if matches!(self.phase, Phase::Translating { .. }) {
+            self.phase = Phase::Compose;
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.editor_mut()
+            .insert(&translate_input::strip_controls(text));
+        self.source_changed();
+    }
+
+    fn submit(&mut self) -> Action {
+        match &self.phase {
+            Phase::Translating { .. } => Action::None,
+            Phase::Review { .. } => Self::send(&self.english),
+            Phase::Compose => {
+                let source = self.source.text.trim().to_string();
+                if source.is_empty() {
+                    return Action::None;
+                }
+                if translate_input::is_plain_command(&source) {
+                    return Action::Send(source);
+                }
+                if source.chars().count() > MAX_SOURCE_CHARS {
+                    self.status = Some(format!(
+                        "Text is over {MAX_SOURCE_CHARS} characters. Nothing was sent"
+                    ));
+                    return Action::None;
+                }
+                let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+                self.status = None;
+                self.phase = Phase::Translating { request };
+                Action::Translate { request, source }
+            }
+        }
+    }
+
+    fn send(editor: &Editor) -> Action {
+        let text = translate_input::sanitize(&editor.text);
+        if text.is_empty() {
+            Action::None
+        } else {
+            Action::Send(text)
+        }
+    }
+
+    fn next_variant(&mut self) {
+        if let Phase::Review { variants, index } = &mut self.phase {
+            // Keep hand edits when cycling through the alternatives.
+            variants[*index].text = std::mem::take(&mut self.english.text);
+            *index = (*index + 1) % variants.len();
+            self.english = Editor::new(variants[*index].text.clone());
+        }
+    }
+
+    fn finish(&mut self, request: u64, result: Result<Vec<Variant>, String>) {
+        if self.phase != (Phase::Translating { request }) {
+            return;
+        }
+        match result {
+            Ok(variants) if !variants.is_empty() => {
+                self.english = Editor::new(variants[0].text.clone());
+                self.phase = Phase::Review { variants, index: 0 };
+            }
+            Ok(_) => self.phase = Phase::Compose,
+            Err(message) => {
+                self.phase = Phase::Compose;
+                self.status = Some(format!("{message}. Nothing was sent"));
+            }
+        }
+    }
+
+    fn key(&mut self, key: KeyCode, mods: KeyModifiers) -> Action {
+        match (key, mods) {
+            (KeyCode::Enter, KeyModifiers::NONE) => return self.submit(),
+            (KeyCode::Enter, KeyModifiers::ALT) => return Self::send(&self.source),
+            (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::SUPER) => self.insert("\n"),
+            (KeyCode::Tab, KeyModifiers::NONE) => self.next_variant(),
+            (KeyCode::Escape, KeyModifiers::NONE) => {
+                if self.phase == Phase::Compose {
+                    return Action::Close;
+                }
+                self.phase = Phase::Compose;
+            }
+            // An empty buffer has nothing to delete, so Backspace leaves it.
+            (KeyCode::Backspace, KeyModifiers::NONE)
+                if self.phase == Phase::Compose && self.source.text.is_empty() =>
+            {
+                return Action::Close
+            }
+            _ => {
+                if self.editor_mut().key(key, mods) == Some(true) {
+                    self.source_changed();
+                }
+            }
+        }
+        Action::None
+    }
+
+    fn hints(&self) -> &'static str {
+        match &self.phase {
+            Phase::Compose => {
+                "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc close"
+            }
+            Phase::Translating { .. } => "Translating…   Esc cancel",
+            Phase::Review { variants, .. } if variants.len() > 1 => {
+                "Enter send   Tab rephrase   Opt+Enter send original   Esc edit source"
+            }
+            Phase::Review { .. } => "Enter send   Opt+Enter send original   Esc edit source",
+        }
+    }
+}
+
+/// Splits text into rows of at most `cols` cells, breaking at spaces or
+/// around wide characters where possible. Rows are character ranges; a line break belongs to no row.
+fn wrap(text: &str, cols: usize) -> Vec<(usize, usize)> {
+    let cols = cols.max(2);
+    let mut rows = vec![];
+    let mut start = 0;
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        let mut row = 0;
+        let mut width = 0;
+        let mut last_break = None;
+        let mut idx = 0;
+        while idx < chars.len() {
+            let cell = grapheme_column_width(&chars[idx].to_string(), None);
+            if width + cell > cols && idx > row {
+                let end = last_break.filter(|at| *at > row).unwrap_or(idx);
+                rows.push((start + row, start + end));
+                row = end;
+                idx = end;
+                width = 0;
+                last_break = None;
+                continue;
+            }
+            if cell > 1 {
+                last_break = Some(idx);
+            }
+            width += cell;
+            idx += 1;
+            if cell > 1 || chars[idx - 1] == ' ' {
+                last_break = Some(idx);
+            }
+        }
+        rows.push((start + row, start + chars.len()));
+        start += chars.len() + 1;
+    }
+    rows
+}
+
+/// The row a cursor is drawn on. At a soft wrap that is the start of the
+/// next row, where the next character will land.
+fn cursor_row(rows: &[(usize, usize)], cursor: usize) -> usize {
+    rows.iter()
+        .rposition(|(start, end)| (*start..=*end).contains(&cursor))
+        .unwrap_or(rows.len().saturating_sub(1))
+}
+
+fn visible_rows(total: usize, cursor_row: Option<usize>) -> std::ops::Range<usize> {
+    let count = total.min(MAX_FIELD_ROWS);
+    let start = cursor_row
+        .map_or(0, |row| (row + 1).saturating_sub(count))
+        .min(total - count);
+    start..start + count
+}
+
+fn slice(text: &str, start: usize, end: usize) -> String {
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .collect()
+}
+
+/// Option+E and friends report their pending accent as a composition too.
+/// Those type a single letter and must keep going to the program.
+fn is_input_method_text(composing: &str) -> bool {
+    composing
+        .chars()
+        .any(|c| c.is_alphanumeric() && !('\u{02b0}'..='\u{02ff}').contains(&c))
+}
+
+/// Cmd shortcuts that edit the buffer itself. Their bindings, such as Cmd+Left
+/// sending Ctrl+A, are written for the shell.
+fn edits_buffer(phys: Option<PhysKeyCode>, mods: Modifiers, action: &KeyAssignment) -> bool {
+    (mods == Modifiers::SUPER && matches!(phys, Some(PhysKeyCode::A | PhysKeyCode::X)))
+        || matches!(
+            action,
+            KeyAssignment::SendKey(_)
+                | KeyAssignment::SendString(_)
+                | KeyAssignment::Nop
+                | KeyAssignment::DisableDefaultAssignment
+        )
+}
+
+fn is_password_input(pane: &dyn Pane) -> bool {
+    match pane.get_metadata() {
+        Value::Object(meta) => matches!(
+            meta.get(&Value::String("password_input".to_string())),
+            Some(Value::Bool(true))
+        ),
+        _ => false,
+    }
+}
+
+struct Colors {
+    text: LinearRgba,
+    muted: LinearRgba,
+    accent: LinearRgba,
+    background: LinearRgba,
+    border: LinearRgba,
+}
+
+fn blend(from: SrgbaTuple, to: SrgbaTuple, amount: f32) -> LinearRgba {
+    let mix = |a: f32, b: f32| a + (b - a) * amount;
+    SrgbaTuple(mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2), 1.0).to_linear()
+}
+
+pub struct TranslateInput {
+    element: RefCell<Option<Vec<ComputedElement>>>,
+    pane_id: PaneId,
+    state: RefCell<State>,
+}
+
+impl TranslateInput {
+    fn save_draft(&self, term_window: &TermWindow) {
+        let draft = self.state.borrow().source.text.clone();
+        term_window.pane_state(self.pane_id).translate_draft = draft;
+    }
+
+    fn act(&self, action: Action, term_window: &mut TermWindow) {
+        match action {
+            Action::None => {}
+            Action::Close => term_window.cancel_modal(),
+            Action::Translate { request, source } => {
+                self.request(request, source, term_window);
+            }
+            Action::Send(text) => {
+                if let Err(err) = self.send(&text, term_window) {
+                    log::error!("translate input: {err:#}");
+                    self.state.borrow_mut().status = Some(format!("Could not send: {err}"));
+                }
+            }
+        }
+    }
+
+    fn request(&self, request: u64, source: String, term_window: &TermWindow) {
+        let Some(window) = term_window.window.clone() else {
+            return;
+        };
+        let pane_id = self.pane_id;
+        crate::thread_util::spawn_with_pool(move || {
+            let result = translate_input::translate(&source);
+            window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                Self::with_open(term_window, pane_id, |input| {
+                    input.state.borrow_mut().finish(request, result)
+                });
+            })));
+        });
+    }
+
+    /// Runs `f` if this pane's buffer is still open when a worker or the
+    /// clipboard answers.
+    fn with_open(term_window: &mut TermWindow, pane_id: PaneId, f: impl FnOnce(&Self)) {
+        let Some(modal) = term_window.get_modal() else {
+            return;
+        };
+        if let Some(input) = modal
+            .downcast_ref::<TranslateInput>()
+            .filter(|input| input.pane_id == pane_id)
+        {
+            f(input);
+            input.save_draft(term_window);
+            term_window.invalidate_modal();
+        }
+    }
+
+    fn send(&self, text: &str, term_window: &mut TermWindow) -> anyhow::Result<()> {
+        let pane = Mux::get()
+            .get_pane(self.pane_id)
+            .context("the pane is gone")?;
+        anyhow::ensure!(
+            !is_password_input(&*pane),
+            "the program is asking for a password"
+        );
+        let window = term_window.window.clone().context("the window is gone")?;
+        let result = pane.send_paste(text);
+        term_window.finish_terminal_input(&pane, result)?;
+
+        term_window.pane_state(self.pane_id).translate_draft.clear();
+        term_window.cancel_modal();
+        term_window.maybe_scroll_to_bottom_for_input(&pane);
+
+        let pane_id = self.pane_id;
+        promise::spawn::spawn(async move {
+            Timer::after(SUBMIT_DELAY).await;
+            window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                let Some(pane) = Mux::get().get_pane(pane_id) else {
+                    return;
+                };
+                // Through the key encoder, so programs that turned on an
+                // extended keyboard protocol see the Enter they expect.
+                let result = pane
+                    .key_down(KeyCode::Enter, KeyModifiers::NONE)
+                    .and_then(|()| pane.key_up(KeyCode::Enter, KeyModifiers::NONE));
+                if let Err(err) = term_window.finish_terminal_input(&pane, result) {
+                    log::error!("translate input: submit failed: {err:#}");
+                }
+            })));
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn paste_from(&self, source: ClipboardPasteSource, term_window: &TermWindow) {
+        let Some(window) = term_window.window.clone() else {
+            return;
+        };
+        let clipboard = match source {
+            ClipboardPasteSource::Clipboard => Clipboard::Clipboard,
+            ClipboardPasteSource::PrimarySelection => Clipboard::PrimarySelection,
+        };
+        let pane_id = self.pane_id;
+        let future = window.get_clipboard(clipboard);
+        promise::spawn::spawn(async move {
+            match future.await {
+                Ok(text) => {
+                    window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                        Self::with_open(term_window, pane_id, |input| {
+                            input.state.borrow_mut().insert(&text)
+                        });
+                    })));
+                }
+                Err(err) => log::warn!("failed to read clipboard for translate input: {err:#}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Whether the buffer's pane is still the one the user is looking at.
+    /// Tabs can also change from the remote page or a script, which never
+    /// pass through `perform_assignment`.
+    fn is_current(&self, term_window: &TermWindow) -> bool {
+        term_window
+            .get_active_pane_no_overlay()
+            .is_some_and(|pane| pane.pane_id() == self.pane_id)
+            && term_window.pane_state(self.pane_id).overlay.is_none()
+    }
+
+    fn compute(&self, term_window: &mut TermWindow) -> anyhow::Result<Vec<ComputedElement>> {
+        let Some(pos) = term_window
+            .get_panes_to_render()
+            .into_iter()
+            .find(|pos| pos.pane.pane_id() == self.pane_id)
+        else {
+            return Ok(vec![]);
+        };
+        let font = term_window
+            .fonts
+            .default_font()
+            .context("resolve translate input font")?;
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+        let cell_width = metrics.cell_size.width as f32;
+        let cell_height = metrics.cell_size.height as f32;
+
+        let palette = term_window.palette().clone();
+        let colors = Colors {
+            text: blend(palette.foreground, palette.background, 0.0),
+            muted: blend(palette.foreground, palette.background, 0.3),
+            accent: blend(palette.colors.0[3], palette.foreground, 0.2),
+            background: blend(palette.background, palette.foreground, 0.07),
+            border: blend(palette.background, palette.foreground, 0.3),
+        };
+
+        let pane_cell = term_window.render_metrics.cell_size;
+        let (_, padding_top) = term_window.padding_left_top();
+        let origin_y = term_window.terminal_first_row_offset() + padding_top;
+        let left = term_window.content_left_inset() + (pos.left as isize * pane_cell.width) as f32;
+        let top = origin_y + (pos.top as isize * pane_cell.height) as f32;
+        let bottom = top + (pos.height as isize * pane_cell.height) as f32;
+        let width = (pos.width as isize * pane_cell.width) as f32;
+
+        let pad_x = cell_width;
+        let pad_y = (cell_height * 0.3).round();
+        // One cell spare: the box layout drops a glyph that touches the edge.
+        let cols = (((width - 2.0 * pad_x - 2.0) / cell_width) as usize).saturating_sub(1);
+        let text_cols = cols.saturating_sub(TAG_COLS).max(2);
+
+        let composing = match term_window.composition_status() {
+            DeadKeyStatus::Composing(text) => text.clone(),
+            DeadKeyStatus::None => String::new(),
+        };
+
+        let state = self.state.borrow();
+        let reviewing = matches!(state.phase, Phase::Review { .. });
+        let mut rows: Vec<Element> = vec![];
+        let mut caret_at = None;
+
+        let mut fields = vec![(
+            Language::detect(&format!("{}{composing}", state.source.text)).tag(),
+            &state.source,
+            !reviewing,
+        )];
+        if reviewing {
+            fields.push(("EN", &state.english, true));
+        }
+        for (tag, editor, active) in fields {
+            let mut text = editor.text.clone();
+            let mut cursor = editor.cursor;
+            let mut preedit = 0..0;
+            if active && !composing.is_empty() {
+                let shown = if editor.all_selected {
+                    text.clear();
+                    0
+                } else {
+                    cursor
+                };
+                let at = text
+                    .char_indices()
+                    .nth(shown)
+                    .map_or(text.len(), |(b, _)| b);
+                text.insert_str(at, &composing);
+                cursor = shown + composing.chars().count();
+                preedit = shown..cursor;
+            }
+            let wrapped = wrap(&text, text_cols);
+            let cursor_row = active.then(|| cursor_row(&wrapped, cursor));
+            for (nth, row) in visible_rows(wrapped.len(), cursor_row).enumerate() {
+                let (start, end) = wrapped[row];
+                let label = if nth == 0 { tag } else { "" };
+                let mut kids = vec![Self::text(
+                    &font,
+                    format!("{label:<TAG_COLS$}"),
+                    colors.muted,
+                )];
+                let caret = (cursor_row == Some(row)).then_some(cursor);
+                let mut cuts = vec![start, end];
+                cuts.extend(
+                    [Some(preedit.start), Some(preedit.end), caret]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|cut| (start..=end).contains(cut)),
+                );
+                cuts.sort_unstable();
+                cuts.dedup();
+                if caret == Some(start) {
+                    caret_at = Some((rows.len(), kids.len()));
+                    kids.push(Self::caret(&font, &metrics, colors.accent));
+                }
+                for pair in cuts.windows(2) {
+                    let segment = slice(&text, pair[0], pair[1]);
+                    let selected = active && editor.all_selected && composing.is_empty();
+                    let color = if preedit.contains(&pair[0]) {
+                        colors.accent
+                    } else if active {
+                        colors.text
+                    } else {
+                        colors.muted
+                    };
+                    let mut element = Self::text(&font, segment, color);
+                    if selected {
+                        element = element.colors(ElementColors {
+                            border: BorderColor::default(),
+                            bg: colors.text.into(),
+                            text: colors.background.into(),
+                        });
+                    }
+                    kids.push(element);
+                    if caret == Some(pair[1]) {
+                        caret_at = Some((rows.len(), kids.len()));
+                        kids.push(Self::caret(&font, &metrics, colors.accent));
+                    }
+                }
+                rows.push(Self::row(&font, kids));
+            }
+        }
+
+        let mut line = |parts: &[(&str, LinearRgba)]| {
+            let text: String = parts.iter().map(|(text, _)| *text).collect();
+            let color_at = |idx: usize| {
+                let mut end = 0;
+                parts
+                    .iter()
+                    .find(|(text, _)| {
+                        end += text.chars().count();
+                        idx < end
+                    })
+                    .map_or(colors.muted, |(_, color)| *color)
+            };
+            let split = parts[0].0.chars().count();
+            for (start, end) in wrap(&text, text_cols) {
+                let mut kids = vec![Self::text(&font, " ".repeat(TAG_COLS), colors.muted)];
+                let middle = split.clamp(start, end);
+                for (from, to) in [(start, middle), (middle, end)] {
+                    if from < to {
+                        kids.push(Self::text(&font, slice(&text, from, to), color_at(from)));
+                    }
+                }
+                rows.push(Self::row(&font, kids));
+            }
+        };
+        if let Phase::Review { variants, index } = &state.phase {
+            let variant = &variants[*index];
+            if !variant.note.is_empty() {
+                let gap = if variant.phrase.is_empty() { "" } else { "  " };
+                line(&[
+                    (&format!("{}{gap}", variant.phrase), colors.accent),
+                    (&variant.note, colors.muted),
+                ]);
+            }
+        }
+        if let Some(status) = &state.status {
+            line(&[(status, colors.accent)]);
+        }
+        line(&[(state.hints(), colors.muted)]);
+        drop(state);
+
+        let element = Element::new(&font, ElementContent::Children(rows))
+            .colors(ElementColors {
+                border: BorderColor::new(colors.border),
+                bg: colors.background.into(),
+                text: colors.text.into(),
+            })
+            .padding(BoxDimension {
+                left: Dimension::Pixels(pad_x),
+                right: Dimension::Pixels(pad_x),
+                top: Dimension::Pixels(pad_y),
+                bottom: Dimension::Pixels(pad_y),
+            })
+            .border(BoxDimension::new(Dimension::Pixels(1.0)))
+            .min_width(Some(Dimension::Pixels(width - 2.0 * pad_x - 2.0)))
+            .display(DisplayType::Block);
+
+        let dimensions = term_window.dimensions;
+        let mut computed = term_window.compute_element(
+            &LayoutContext {
+                height: DimensionContext {
+                    dpi: dimensions.dpi as f32,
+                    pixel_max: dimensions.pixel_height as f32,
+                    pixel_cell: cell_height,
+                },
+                width: DimensionContext {
+                    dpi: dimensions.dpi as f32,
+                    pixel_max: dimensions.pixel_width as f32,
+                    pixel_cell: cell_width,
+                },
+                bounds: euclid::rect(left, 0.0, width, dimensions.pixel_height as f32),
+                metrics: &metrics,
+                gl_state: term_window
+                    .render_state
+                    .as_ref()
+                    .context("no render state")?,
+                zindex: 100,
+            },
+            &element,
+        )?;
+        let y = (bottom - computed.bounds.height()).max(top).round();
+        computed.translate(euclid::vec2(0.0, y - computed.bounds.min_y()));
+
+        if let Some(caret) = caret_at.and_then(|(row, kid)| {
+            let row = Self::child(&computed, row)?;
+            Self::child(row, kid)
+        }) {
+            // The input method places its candidate window from this.
+            let rect = Rect::new(
+                Point::new(
+                    caret.content_rect.min_x().floor() as isize,
+                    caret.content_rect.min_y().floor() as isize,
+                ),
+                Size::new(2, metrics.cell_size.height),
+            );
+            if let Some(window) = &term_window.window {
+                window.set_text_cursor_position(rect);
+            }
+        }
+        Ok(vec![computed])
+    }
+
+    fn child(element: &ComputedElement, idx: usize) -> Option<&ComputedElement> {
+        match &element.content {
+            ComputedElementContent::Children(kids) => kids.get(idx),
+            _ => None,
+        }
+    }
+
+    fn text(
+        font: &Rc<wezterm_font::LoadedFont>,
+        text: impl Into<String>,
+        color: LinearRgba,
+    ) -> Element {
+        Element::new(font, ElementContent::Text(text.into())).colors(ElementColors {
+            border: BorderColor::default(),
+            bg: InheritableColor::Inherited,
+            text: color.into(),
+        })
+    }
+
+    fn row(font: &Rc<wezterm_font::LoadedFont>, kids: Vec<Element>) -> Element {
+        Element::new(font, ElementContent::Children(kids)).display(DisplayType::Block)
+    }
+
+    /// Drawn over the insertion point; the negative margin keeps it from
+    /// taking layout width.
+    fn caret(
+        font: &Rc<wezterm_font::LoadedFont>,
+        metrics: &RenderMetrics,
+        color: LinearRgba,
+    ) -> Element {
+        Element::new(font, ElementContent::Text(String::new()))
+            .min_width(Some(Dimension::Pixels(2.0)))
+            .min_height(Some(Dimension::Pixels(metrics.cell_size.height as f32)))
+            .margin(BoxDimension {
+                left: Dimension::Pixels(0.0),
+                right: Dimension::Pixels(-2.0),
+                top: Dimension::Pixels(0.0),
+                bottom: Dimension::Pixels(0.0),
+            })
+            .colors(ElementColors {
+                border: BorderColor::default(),
+                bg: color.into(),
+                text: color.into(),
+            })
+    }
+}
+
+impl Modal for TranslateInput {
+    /// Menu key equivalents reach us here before `keyDown`. Anything declined
+    /// closes the buffer; the draft is kept and Cmd+E brings it back.
+    fn perform_assignment(&self, assignment: &KeyAssignment, term_window: &mut TermWindow) -> bool {
+        match assignment {
+            KeyAssignment::CopyTo(destination) => {
+                let state = self.state.borrow();
+                let editor = state.editor();
+                if editor.all_selected {
+                    term_window.copy_to_clipboard(*destination, editor.text.clone());
+                }
+                true
+            }
+            KeyAssignment::PasteFrom(source) => {
+                self.paste_from(*source, term_window);
+                true
+            }
+            KeyAssignment::EmitEvent(name) if name == EVENT_NAME => {
+                term_window.pane_state(self.pane_id).translate_armed = false;
+                term_window.cancel_modal();
+                term_window.show_toast("Translate Input off for this pane".to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn mouse_event(&self, event: MouseEvent, term_window: &mut TermWindow) -> anyhow::Result<()> {
+        // Clicks must not lose what was typed, but the reply above the
+        // buffer still has to scroll while writing the next message.
+        if matches!(event.kind, wezterm_term::MouseEventKind::Press)
+            && matches!(
+                event.button,
+                wezterm_term::MouseButton::WheelUp(_) | wezterm_term::MouseButton::WheelDown(_)
+            )
+        {
+            if let Some(pane) = Mux::get().get_pane(self.pane_id) {
+                if !pane.is_alt_screen_active() {
+                    term_window.scroll_by_current_event_wheel_delta(&pane)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn key_down(
+        &self,
+        key: KeyCode,
+        mods: KeyModifiers,
+        term_window: &mut TermWindow,
+    ) -> anyhow::Result<bool> {
+        if !self.is_current(term_window) {
+            term_window.cancel_modal();
+            return Ok(true);
+        }
+        let action = self.state.borrow_mut().key(key, mods);
+        self.save_draft(term_window);
+        self.act(action, term_window);
+        term_window.invalidate_modal();
+        Ok(true)
+    }
+
+    fn computed_element(
+        &self,
+        term_window: &mut TermWindow,
+    ) -> anyhow::Result<Ref<'_, [ComputedElement]>> {
+        if !self.is_current(term_window) {
+            self.element.borrow_mut().replace(vec![]);
+            term_window.cancel_modal();
+        } else if self.element.borrow().is_none() {
+            let element = self.compute(term_window)?;
+            self.element.borrow_mut().replace(element);
+        }
+        Ok(Ref::map(self.element.borrow(), |value| {
+            value.as_deref().unwrap_or(&[])
+        }))
+    }
+
+    fn reconfigure(&self, _term_window: &mut TermWindow) {
+        self.element.borrow_mut().take();
+    }
+}
+
+impl TermWindow {
+    fn open_translate_input(&mut self, pane_id: PaneId) {
+        let draft = self.pane_state(pane_id).translate_draft.clone();
+        self.set_modal(Rc::new(TranslateInput {
+            element: RefCell::new(None),
+            pane_id,
+            state: RefCell::new(State::new(draft)),
+        }));
+    }
+
+    /// Cmd+E with the buffer closed. With it open, the modal handles the
+    /// event first and turns it off.
+    pub(super) fn show_translate_input(&mut self, pane: &Arc<dyn Pane>) {
+        let pane_id = pane.pane_id();
+        if self.pane_state(pane_id).overlay.is_some() {
+            return;
+        }
+        if is_password_input(&**pane) {
+            self.show_toast("Translate Input is unavailable at a password prompt".to_string());
+            return;
+        }
+        self.pane_state(pane_id).translate_armed = true;
+        self.open_translate_input(pane_id);
+    }
+
+    /// Keys the modal would otherwise get wrong, taken from the raw event.
+    ///
+    /// Shift+Enter: with an input method active, AppKit turns it into
+    /// `insertNewline:`, which arrives as a plain Enter and would submit.
+    ///
+    /// Cmd shortcuts: the window intercepts Cmd+letter ahead of the menu, so
+    /// Cmd+V arrives as a key and never as the menu's `PasteFrom`.
+    pub(super) fn translate_input_raw_key(&mut self, key: &RawKeyEvent) {
+        if !key.key_is_down || *self.composition_status() != DeadKeyStatus::None {
+            return;
+        }
+        let Some(modal) = self.get_modal() else {
+            return;
+        };
+        if modal.downcast_ref::<TranslateInput>().is_none() {
+            return;
+        }
+        let mods = key.modifiers.remove_positional_mods();
+        if mods == Modifiers::SHIFT && key.phys_code == Some(PhysKeyCode::Return) {
+            match modal.key_down(KeyCode::Enter, KeyModifiers::SHIFT, self) {
+                Ok(_) => key.set_handled(),
+                Err(err) => log::error!("translate input: {err:#}"),
+            }
+            return;
+        }
+        if !mods.contains(Modifiers::SUPER) {
+            return;
+        }
+        let Some(pane) = self.get_active_pane_no_overlay() else {
+            return;
+        };
+        let Some(action) = self.raw_key_assignment(&pane, key) else {
+            return;
+        };
+        if edits_buffer(key.phys_code, mods, &action) {
+            return;
+        }
+        if let Err(err) = self.perform_key_assignment(&pane, &action) {
+            log::error!("translate input: {action:?} failed: {err:#}");
+        }
+        key.set_handled();
+    }
+
+    /// Called for every composition change, before it is drawn.
+    pub(super) fn translate_input_composition_changed(&mut self) {
+        if let Some(modal) = self.get_modal() {
+            if modal.downcast_ref::<TranslateInput>().is_some() {
+                self.invalidate_modal();
+            }
+            return;
+        }
+        let starts_text = matches!(
+            self.composition_status(),
+            DeadKeyStatus::Composing(text) if is_input_method_text(text)
+        );
+        if !starts_text {
+            return;
+        }
+        let Some(pane) = self.get_active_pane_no_overlay() else {
+            return;
+        };
+        let pane_id = pane.pane_id();
+        {
+            let state = self.pane_state(pane_id);
+            if !state.translate_armed || state.overlay.is_some() {
+                return;
+            }
+        }
+        if crate::tabbar::foreground_agent_cli(&*pane).is_some() && !is_password_input(&*pane) {
+            self.open_translate_input(pane_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    fn variant(text: &str) -> Variant {
+        Variant {
+            text: text.to_string(),
+            ..Variant::default()
+        }
+    }
+
+    fn type_text(state: &mut State, text: &str) {
+        for c in text.chars() {
+            assert_eq!(state.key(KeyCode::Char(c), NONE), Action::None);
+        }
+    }
+
+    fn translate(state: &mut State) -> u64 {
+        match state.key(KeyCode::Enter, NONE) {
+            Action::Translate { request, .. } => request,
+            other => panic!("expected a request, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn enter_translates_then_sends_the_english() {
+        let mut state = State::new(String::new());
+        type_text(&mut state, "直して");
+        let request = translate(&mut state);
+        // A second Enter while waiting must not send anything.
+        assert_eq!(state.key(KeyCode::Enter, NONE), Action::None);
+        state.finish(request, Ok(vec![variant("Fix it"), variant("Repair it")]));
+        type_text(&mut state, "!");
+        assert_eq!(
+            state.key(KeyCode::Enter, NONE),
+            Action::Send("Fix it!".to_string())
+        );
+        assert_eq!(state.source.text, "直して");
+    }
+
+    #[test]
+    fn failure_keeps_the_source_and_sends_nothing() {
+        let mut state = State::new("直して".to_string());
+        let request = translate(&mut state);
+        state.finish(request, Err("Timed out".to_string()));
+        assert_eq!(state.phase, Phase::Compose);
+        assert_eq!(state.source.text, "直して");
+        assert_eq!(state.status.as_deref(), Some("Timed out. Nothing was sent"));
+        assert_ne!(translate(&mut state), request);
+    }
+
+    #[test]
+    fn stale_answers_are_ignored() {
+        let mut state = State::new("直して".to_string());
+        let first = translate(&mut state);
+        type_text(&mut state, "ね");
+        assert_eq!(state.phase, Phase::Compose);
+        state.finish(first, Ok(vec![variant("Fix it")]));
+        assert_eq!(state.phase, Phase::Compose);
+
+        let second = translate(&mut state);
+        assert_eq!(state.key(KeyCode::Escape, NONE), Action::None);
+        state.finish(second, Ok(vec![variant("Fix it")]));
+        assert_eq!(state.phase, Phase::Compose);
+    }
+
+    #[test]
+    fn tab_cycles_variants_and_keeps_edits() {
+        let mut state = State::new("直して".to_string());
+        let request = translate(&mut state);
+        state.finish(request, Ok(vec![variant("Fix it"), variant("Repair it")]));
+        type_text(&mut state, " now");
+        state.key(KeyCode::Tab, NONE);
+        assert_eq!(state.english.text, "Repair it");
+        state.key(KeyCode::Tab, NONE);
+        assert_eq!(state.english.text, "Fix it now");
+    }
+
+    #[test]
+    fn escape_steps_back_before_closing() {
+        let mut state = State::new("直して".to_string());
+        let request = translate(&mut state);
+        state.finish(request, Ok(vec![variant("Fix it")]));
+        assert_eq!(state.key(KeyCode::Escape, NONE), Action::None);
+        assert_eq!(state.editor().text, "直して");
+        assert_eq!(state.key(KeyCode::Escape, NONE), Action::Close);
+    }
+
+    #[test]
+    fn commands_and_originals_skip_the_model() {
+        let mut state = State::new("/help".to_string());
+        assert_eq!(
+            state.key(KeyCode::Enter, NONE),
+            Action::Send("/help".to_string())
+        );
+        let mut state = State::new("直して".to_string());
+        assert_eq!(
+            state.key(KeyCode::Enter, KeyModifiers::ALT),
+            Action::Send("直して".to_string())
+        );
+        let mut state = State::new("  \n ".to_string());
+        assert_eq!(state.key(KeyCode::Enter, NONE), Action::None);
+        assert_eq!(state.key(KeyCode::Enter, KeyModifiers::ALT), Action::None);
+    }
+
+    #[test]
+    fn newline_keys_do_not_submit() {
+        let mut state = State::new("a".to_string());
+        for mods in [KeyModifiers::SHIFT, KeyModifiers::SUPER] {
+            assert_eq!(state.key(KeyCode::Enter, mods), Action::None);
+        }
+        assert_eq!(state.source.text, "a\n\n");
+    }
+
+    #[test]
+    fn editing_keys_work_on_wide_text() {
+        let mut editor = Editor::new("修复 这个 测试".to_string());
+        editor.key(KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(editor.text, "修复 这个 ");
+        editor.key(KeyCode::Home, NONE);
+        editor.key(KeyCode::Delete, NONE);
+        editor.insert("恢");
+        assert_eq!(editor.text, "恢复 这个 ");
+        editor.key(KeyCode::Char('a'), KeyModifiers::SUPER);
+        editor.key(KeyCode::Char('x'), NONE);
+        assert_eq!((editor.text.as_str(), editor.cursor), ("x", 1));
+
+        let mut editor = Editor::new("abc\nd\nefg".to_string());
+        editor.key(KeyCode::UpArrow, NONE);
+        assert_eq!(editor.cursor, 5);
+        editor.key(KeyCode::UpArrow, NONE);
+        assert_eq!(editor.cursor, 1);
+        editor.key(KeyCode::DownArrow, NONE);
+        editor.key(KeyCode::DownArrow, NONE);
+        assert_eq!(editor.cursor, 7);
+    }
+
+    #[test]
+    fn wrapping_counts_cells_and_prefers_spaces() {
+        let rows = |text: &str, cols| {
+            wrap(text, cols)
+                .into_iter()
+                .map(|(start, end)| slice(text, start, end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("fix the test", 8), ["fix the ", "test"]);
+        assert_eq!(rows("修复测试", 5), ["修复", "测试"]);
+        assert_eq!(rows("ab 修复测试", 8), ["ab 修复", "测试"]);
+        assert_eq!(rows("a\n\nb", 5), ["a", "", "b"]);
+        assert_eq!(rows("", 5), [""]);
+        assert_eq!(rows("abcdefg", 3), ["abc", "def", "g"]);
+        // Too narrow for a wide character still makes progress.
+        assert_eq!(rows("修复", 1), ["修", "复"]);
+    }
+
+    #[test]
+    fn cursor_stays_visible_in_long_text() {
+        let rows = wrap("abcdef", 3);
+        assert_eq!(cursor_row(&rows, 3), 1);
+        assert_eq!(cursor_row(&rows, 6), 1);
+        assert_eq!(visible_rows(20, Some(19)), 14..20);
+        assert_eq!(visible_rows(20, Some(0)), 0..6);
+        assert_eq!(visible_rows(2, None), 0..2);
+    }
+
+    #[test]
+    fn only_input_methods_open_the_buffer() {
+        for text in ["zhong", "に", "ㅎ", "中"] {
+            assert!(is_input_method_text(text), "{}", text);
+        }
+        for text in ["", "´", "`", "¨", "ˆ", "˜"] {
+            assert!(!is_input_method_text(text), "{}", text);
+        }
+    }
+
+    #[test]
+    fn command_shortcuts_leave_the_buffer_except_editing_ones() {
+        let paste = KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard);
+        let toggle = KeyAssignment::EmitEvent(EVENT_NAME.to_string());
+        let newline = KeyAssignment::SendString("\n".to_string());
+        let cmd = Modifiers::SUPER;
+        assert!(!edits_buffer(Some(PhysKeyCode::V), cmd, &paste));
+        assert!(!edits_buffer(Some(PhysKeyCode::E), cmd, &toggle));
+        assert!(edits_buffer(Some(PhysKeyCode::Return), cmd, &newline));
+        assert!(edits_buffer(Some(PhysKeyCode::A), cmd, &toggle));
+        assert!(!edits_buffer(
+            Some(PhysKeyCode::A),
+            cmd | Modifiers::SHIFT,
+            &toggle
+        ));
+    }
+}

@@ -377,6 +377,7 @@ impl CommandDef {
                 action,
                 EmitEvent(name)
                     if name == "kaku-ai-chat"
+                        || name == "kaku-translate-input"
                         || name == "kaku-launch-lazygit"
                         || name == "kaku-launch-yazi"
                         || name == "run-kaku-ai-config"
@@ -730,6 +731,7 @@ impl CommandDef {
                     SpawnWindow => 10,
                     SpawnTab(_) | SpawnCommandInNewTab(_) => 20,
                     EmitEvent(name) if name == "kaku-ai-chat" => 20,
+                    EmitEvent(name) if name == "kaku-translate-input" => 21,
                     EmitEvent(name) if name == "run-kaku-ai-config" => 21,
                     EmitEvent(name) if name == "kaku-launch-lazygit" => 22,
                     EmitEvent(name) if name == "kaku-launch-yazi" => 23,
@@ -1667,6 +1669,15 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
                     brief: "AI Chat".into(),
                     doc: "Open AI conversation in current terminal pane".into(),
                     keys: vec![(Modifiers::SUPER, "l".into())],
+                    args: &[ArgType::ActivePane],
+                    menubar: &["Shell"],
+                    icon: None,
+                }
+            } else if name == "kaku-translate-input" {
+                CommandDef {
+                    brief: "Translate Input".into(),
+                    doc: "Write in any language and send English to the active pane".into(),
+                    keys: vec![(Modifiers::SUPER, "e".into())],
                     args: &[ArgType::ActivePane],
                     menubar: &["Shell"],
                     icon: None,
@@ -2727,6 +2738,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         SpawnTab(SpawnTabDomain::CurrentPaneDomain),
         SpawnWindow,
         EmitEvent("kaku-ai-chat".to_string()),
+        EmitEvent("kaku-translate-input".to_string()),
         EmitEvent("run-kaku-ai-config".to_string()),
         EmitEvent("kaku-launch-lazygit".to_string()),
         EmitEvent("kaku-launch-yazi".to_string()),

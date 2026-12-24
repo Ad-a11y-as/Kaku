@@ -28,6 +28,7 @@ str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto
 termwiz.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 tokio-tungstenite.workspace = true
+wezterm-dynamic.workspace = true
 wezterm-font.workspace = true
 wezterm-term.workspace = true
 wezterm-toast-notification.workspace = true

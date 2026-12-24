@@ -5168,6 +5168,13 @@ config.keys = (function() return {
     action = wezterm.action.EmitEvent('kaku-ai-chat'),
   },
 
+  -- Cmd+E: write in any language, review the English, then send it
+  {
+    key = 'e',
+    mods = 'CMD',
+    action = wezterm.action.EmitEvent('kaku-translate-input'),
+  },
+
   -- Cmd+Shift+G: launch lazygit in current pane
   {
     key = 'G',

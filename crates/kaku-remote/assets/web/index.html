@@ -240,6 +240,33 @@
   #help.show { display: flex; }
   #help .card { padding: 16px; border-radius: 10px; background: var(--bar-bg); border: 1px solid var(--line); }
   #help .title { font-size: 14px; color: var(--fg); }
+  /* Translate buffer: text in any language, sent to the program in English.
+     A box over the terminal's last rows, so opening it resizes nothing. It
+     sits outside #stage, whose listeners own every touch and wheel there. */
+  #translate { position: relative; flex: none; height: 0; z-index: 4; display: none; }
+  #translate.show { display: block; }
+  body.tabs-bottom #translate { order: 1; }
+  #translate .box { position: absolute; left: 8px; right: 8px; bottom: 8px; box-sizing: border-box; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; max-height: min(60vh, 420px); overflow-y: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--pop-bg); color: var(--fg); font: 14px/1.5 var(--mono); box-shadow: 0 6px 24px rgba(0,0,0,0.25); }
+  #translate .tag { color: var(--muted); }
+  #translate textarea { display: block; width: 100%; box-sizing: border-box; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; outline: none; resize: none; background: transparent; color: inherit; font: inherit; caret-color: var(--dot, #daae76); }
+  #translate textarea::placeholder { color: var(--muted); opacity: 0.7; }
+  #translate textarea[readonly] { color: var(--muted); }
+  #translate .note, #translate .status, #translate .actions { grid-column: 2; }
+  #translate .note { color: var(--muted); }
+  #translate .note b { margin-right: 1ch; color: var(--dot, #daae76); font-weight: 400; }
+  #translate .status { color: var(--dot, #daae76); overflow-wrap: anywhere; }
+  #translate [hidden] { display: none; }
+  #translate .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #translate button { height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: rgba(255,255,255,0.08); background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg); font: inherit; white-space: nowrap; cursor: pointer; }
+  #translate button.main { background: var(--fg); color: var(--bg); }
+  #translate button:disabled { opacity: 0.45; cursor: default; }
+  #translate kbd { margin-left: 6px; font: inherit; opacity: 0.6; }
+  body.touch #translate .box { font-size: 16px; }
+  body.touch #translate .actions { font-size: 14px; }
+  body.touch #translate button { height: 36px; padding: 0 12px; }
+  body.touch #translate kbd { display: none; }
+  body.translating #toast { top: 16px; bottom: auto; }
+  body.translating #history { top: 52px; bottom: auto; }
   /* Phones and tablets: a key row for what touch keyboards lack, finger-size
      targets, room for the home indicator, and a 16px input so iOS does not
      zoom the page when the keyboard opens. */
@@ -287,6 +314,13 @@
   <div id="find"><input type="text" placeholder="Find" spellcheck="false" autocomplete="off"><span class="count"></span><button type="button" data-dir="older" title="Previous (Enter)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5 5 3.5l3 3"/></svg></button><button type="button" data-dir="newer" title="Next (Shift+Enter)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5 5 6.5l3-3"/></svg></button><button type="button" data-dir="close" title="Close (Esc)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 2.5l5 5M7.5 2.5l-5 5"/></svg></button></div>
   <div id="toast"></div>
 </div>
+<div id="translate" role="group" aria-label="Translate input"><div class="box">
+  <span class="tag" data-tag="source"></span><textarea data-field="source" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Text to translate" placeholder="Write in any language"></textarea>
+  <span class="tag" data-tag="english" hidden>EN</span><textarea data-field="english" rows="1" spellcheck="false" autocomplete="off" aria-label="English to send" hidden></textarea>
+  <div class="note" hidden><b></b><span></span></div>
+  <div class="status" role="status" hidden></div>
+  <div class="actions"></div>
+</div></div>
 <div id="menu" role="menu"></div>
 <div id="help" role="dialog" aria-modal="true"><div class="card"><div class="title">Shortcuts</div><dl></dl></div></div>
 <div id="keys"></div>
@@ -562,7 +596,7 @@
   let recvChain = Promise.resolve();
   // Anything typed, from any key path (keyboard, the phone's key row,
   // paste), goes back to the live screen first, as on the Mac.
-  const INPUT_TYPES = new Set(["key", "text", "paste"]);
+  const INPUT_TYPES = new Set(["key", "text", "paste", "submit"]);
   const send = (msg) => {
     const socket = ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
@@ -674,10 +708,19 @@
   // resized the tab to this window.
   let baseFontSize = 15;
   const TOUCH = matchMedia("(pointer: coarse)").matches;
+  // The translate buffer's state that code before it reads. The pane it is
+  // open for (null while closed), the panes it was opened in, their drafts.
+  let canTranslate = false;
+  let translatePane = null;
+  const translateArmed = new Set();
+  const translateDrafts = new Map();
+  let translateKey = null;
+  let translateField = () => null;
+  let openTranslate = () => {}, closeTranslate = () => {}, toggleTranslate = () => {}, translateDropped = () => {};
   // Back to the terminal after a tab, a pane, a dialog or a menu. On a touch
   // screen focus raises the keyboard, which then came up on every tab switch
   // (#597), so there only a tap on the terminal itself asks for it.
-  const refocus = () => { if (!TOUCH) term.focus(); };
+  const refocus = () => { if (!TOUCH) (translateField() || term).focus(); };
   if (TOUCH) document.body.classList.add("touch");
   // A phone: tabs in a drawer, the keyboard raised from the key row, and a
   // tap on the terminal is a click for the program, never the keyboard.
@@ -1339,6 +1382,7 @@
       send({ type: "key", key: data.toLowerCase(), ctrl: true, alt: false, shift: false });
       return;
     }
+    if (takesTranslation(data)) { openTranslate(data); return; }
     send({ type: "text", data });
   });
   if (TOUCH) {
@@ -1414,6 +1458,17 @@
     document.addEventListener("focusout", () => setTimeout(showKeyboardState));
     new MutationObserver(showKeyboardState).observe(document.body, { attributes: true, attributeFilter: ["class"] });
     keysEl.prepend(keyboardKey);
+    // Acts on the click, like the keyboard key, so iOS lets focus raise the
+    // keyboard.
+    translateKey = document.createElement("button");
+    translateKey.type = "button";
+    translateKey.tabIndex = -1;
+    translateKey.hidden = !canTranslate;
+    translateKey.textContent = "Translate";
+    translateKey.setAttribute("aria-pressed", "false");
+    translateKey.addEventListener("mousedown", (ev) => ev.preventDefault());
+    translateKey.addEventListener("click", () => toggleTranslate());
+    keyboardKey.after(translateKey);
     // When the keyboard opens, iOS shrinks only the visual viewport: size the
     // page to it so the prompt and the key row stay above the keyboard.
     if (window.visualViewport) {
@@ -2201,6 +2256,7 @@
     stopScrolling();
     closePast();
     if (paneId !== null && size.cols) snapshots.set(paneId, snapshot());
+    if (tab.pane_id !== translatePane) closeTranslate();
     paneId = tab.pane_id;
     liveWrapped = [];
     tabId = tab.tab_id;
@@ -2371,11 +2427,11 @@
   const helpEl = document.getElementById("help");
   const HELP = IS_MAC ? [
     ["⌘1–9", "Go to a tab"], ["⌘⇧[  ⌘⇧]", "Previous or next tab"], ["⌘T  ⌘W", "New or close tab"],
-    ["⌘F", "Find in history"], ["⌘K", "Clear"], ["⇧↩", "New line without running"], ["⌘⇧↩", "Zoom the pane"],
+    ["⌘F", "Find in history"], ["⌘K", "Clear"], ["⇧↩", "New line without running"], ["⌘⇧↩", "Zoom the pane"], ["⌘E", "Write in any language, send English"],
     ["⌘ click", "Open a link"], ["⌥ click", "View an image"], ["Drop or paste", "Send files to ~/Downloads/Kaku"],
     ["Double click", "Rename a tab"], ["⌘/", "These shortcuts"],
   ] : [
-    ["Ctrl+Shift+F", "Find in history"], ["Ctrl+Shift+C  V", "Copy or paste"], ["Shift+Enter", "New line without running"],
+    ["Ctrl+Shift+F", "Find in history"], ["Ctrl+Shift+C  V", "Copy or paste"], ["Shift+Enter", "New line without running"], ["Ctrl+Shift+E", "Write in any language, send English"],
     ["Ctrl click", "Open a link"], ["Alt click", "View an image"], ["Drop or paste", "Send files to ~/Downloads/Kaku"],
     ["Double click", "Rename a tab"], ["Ctrl+Shift+/", "These shortcuts"],
   ];
@@ -2848,7 +2904,9 @@
         pasteText(text);
         refocus();
       } catch (_) { toast(`The browser blocked pasting. Press ${IS_MAC ? "Cmd" : "Ctrl"}+V instead.`); }
-    }], ["Search", openFind], null);
+    }], ["Search", openFind]);
+    if (canTranslate) items.push(["Translate Input", () => { if (translatePane === null) toggleTranslate(); else refocus(); }]);
+    items.push(null);
     for (const direction of ["Left", "Right", "Up", "Down"]) {
       items.push(["Split " + direction, () => send({ type: "split_pane", pane_id: target, direction })]);
     }
@@ -2872,6 +2930,8 @@
     tabs = list.filter((t) => !closing.has(t.tab_id));
     const livePanes = new Set(list.flatMap(t => (t.panes?.length ? t.panes : [{ pane_id: t.pane_id }]).map(p => p.pane_id)));
     for (const id of snapshots.keys()) if (!livePanes.has(id)) snapshots.delete(id);
+    for (const id of translateDrafts.keys()) if (!livePanes.has(id)) translateDrafts.delete(id);
+    for (const id of translateArmed) if (!livePanes.has(id)) translateArmed.delete(id);
     attentionTabs = tabs.some((t) => (t.title || "").endsWith("\u2022"));
     renderStatus();
     if (followNewTab) {
@@ -2901,6 +2961,8 @@
   let copyOnSelect = true;
   const onConfig = (cfg) => {
     verifyDigest = !!cfg.verify_digest;
+    canTranslate = !!cfg.translate;
+    if (translateKey) translateKey.hidden = !canTranslate;
     if (typeof cfg.compose_right_option === "boolean") composeOption = { left: !!cfg.compose_left_option, right: cfg.compose_right_option };
     copyOnSelect = cfg.copy_on_select !== false;
     const theme = {};
@@ -3277,13 +3339,244 @@
   // focus its textarea before the browser delivers paste, keypress or IME.
   window.addEventListener("keydown", (ev) => {
     if (!pastOpen || ev.defaultPrevented || termEl.contains(ev.target)) return;
-    if (findEl.contains(ev.target) || dialogEl.contains(ev.target) || ev.target.tagName === "INPUT") return;
+    if (findEl.contains(ev.target) || dialogEl.contains(ev.target) || translateEl.contains(ev.target) || ev.target.tagName === "INPUT") return;
     if (["Shift", "Alt", "Control", "Meta", "CapsLock"].includes(ev.key)) return;
     const copy = /^[cC]$/.test(ev.key) && !ev.altKey &&
       (IS_MAC ? ev.metaKey : ev.ctrlKey && (ev.shiftKey || String(window.getSelection())));
     if (copy) return;
     term.focus();
     handleTerminalKey(ev);
+  }, true);
+
+  // Translate buffer: write in any language, read and edit the English, send
+  // that. It follows the Mac's own (kaku-gui termwindow/translate_input.rs):
+  // Enter translates, Enter again sends, Tab rephrases, Esc steps back, and
+  // once opened in a pane, text an input method commits to an agent there
+  // opens it again. The model runs on the Mac; this page never sees its key.
+  const translateEl = document.getElementById("translate");
+  const translatePart = (selector) => translateEl.querySelector(selector);
+  const sourceEl = translatePart('[data-field="source"]');
+  const englishEl = translatePart('[data-field="english"]');
+  // "compose", "translating", "review" or "sending".
+  let translatePhase = "compose";
+  let translateVariants = [];
+  let translateIndex = 0;
+  let translateRequest = 0;
+  let translateTimer = 0;
+  // An answer that never comes: the Mac's own request ends at 30 s.
+  const TRANSLATE_WAIT = 45000;
+  const SUBMIT_WAIT = 10000;
+  // A slash command or `!` escape in ASCII reaches the program as typed.
+  const isPlainCommand = (text) => /^[/!][\x00-\x7f]*$/.test(text);
+  const languageTag = (text) => /[\u3041-\u30ff\uff66-\uff9f]/.test(text) ? "JA"
+    : /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/.test(text) ? "KO"
+    : /\p{Script=Han}/u.test(text) ? "ZH"
+    : /[^\x00-\x7f]/.test(text.replace(/\P{L}/gu, "")) ? "--" : "EN";
+  // Letters past the accented Latin ones, which a keyboard types directly.
+  const takesTranslation = (data) => canTranslate && paneId !== null && translateArmed.has(paneId) &&
+    !!currentAgent() && /\p{L}/u.test(data.replace(/[\u0000-\u036f]/g, ""));
+  const fitField = (field) => {
+    field.style.height = "auto";
+    field.style.height = field.scrollHeight + "px";
+  };
+  const translateAction = (label, key, run, options = {}) => ({ label, key, run, ...options });
+  const translateActions = () => {
+    const original = translateAction("Send original", (IS_MAC ? "⌥" : "Alt+") + "↩", () => submitTranslated(sourceEl.value));
+    if (translatePhase === "sending") return [translateAction("Sending…", "", () => {}, { main: true, disabled: true })];
+    if (translatePhase === "translating") return [
+      translateAction("Translating…", "", () => {}, { main: true, disabled: true }),
+      translateAction("Cancel", "Esc", backToSource),
+    ];
+    if (translatePhase === "review") return [
+      translateAction("Send", "↩", () => submitTranslated(englishEl.value), { main: true }),
+      ...(translateVariants.length > 1 ? [translateAction("Rephrase", "Tab", nextVariant)] : []),
+      original,
+      translateAction("Edit source", "Esc", backToSource),
+    ];
+    return [
+      translateAction("Translate", "↩", startTranslate, { main: true }),
+      original,
+      translateAction("Close", "Esc", () => closeTranslate(true)),
+    ];
+  };
+  const renderTranslate = (status = "") => {
+    const review = translatePhase === "review" || (translatePhase === "sending" && translateVariants.length > 0);
+    const sending = translatePhase === "sending";
+    translatePart('[data-tag="source"]').textContent = languageTag(sourceEl.value);
+    sourceEl.readOnly = review || sending;
+    englishEl.readOnly = sending;
+    englishEl.hidden = translatePart('[data-tag="english"]').hidden = !review;
+    const variant = review ? translateVariants[translateIndex] : null;
+    const note = translatePart(".note");
+    note.hidden = !(variant && (variant.phrase || variant.note));
+    note.querySelector("b").textContent = variant ? variant.phrase : "";
+    note.querySelector("span").textContent = variant ? variant.note : "";
+    const statusEl = translatePart(".status");
+    statusEl.textContent = status;
+    statusEl.hidden = !status;
+    const actions = translatePart(".actions");
+    actions.textContent = "";
+    for (const { label, key, run, main, disabled } of translateActions()) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.tabIndex = -1;
+      b.textContent = label;
+      b.disabled = !!disabled;
+      b.classList.toggle("main", !!main);
+      if (key) { const k = document.createElement("kbd"); k.textContent = key; b.append(k); }
+      // Keep the text field focused, and the phone's keyboard up.
+      b.addEventListener("mousedown", (ev) => ev.preventDefault());
+      b.addEventListener("click", run);
+      actions.append(b);
+    }
+    fitField(sourceEl);
+    if (review) fitField(englishEl);
+  };
+  translateField = () => translatePane === null ? null : englishEl.hidden ? sourceEl : englishEl;
+  const setPhase = (phase, status = "") => {
+    clearTimeout(translateTimer);
+    translatePhase = phase;
+    if (phase === "compose") translateVariants = [];
+    renderTranslate(status);
+    if (translatePane !== null) translateField().focus();
+  };
+  const backToSource = () => setPhase("compose");
+  openTranslate = (text = "") => {
+    if (paneId === null) return;
+    if (translatePane === null) {
+      translatePane = paneId;
+      translateArmed.add(paneId);
+      sourceEl.value = translateDrafts.get(paneId) || "";
+      englishEl.value = "";
+      translateEl.classList.add("show");
+      document.body.classList.add("translating");
+      if (translateKey) translateKey.setAttribute("aria-pressed", "true");
+      setPhase("compose");
+      sourceEl.setSelectionRange(sourceEl.value.length, sourceEl.value.length);
+    }
+    const field = translateField();
+    field.focus();
+    if (text && !field.readOnly) {
+      field.setRangeText(text, field.selectionStart, field.selectionEnd, "end");
+      field.dispatchEvent(new Event("input"));
+    }
+  };
+  // The draft stays with its pane until it is sent.
+  closeTranslate = (focus = false) => {
+    if (translatePane === null) return;
+    clearTimeout(translateTimer);
+    translateRequest++;
+    if (sourceEl.value.trim()) translateDrafts.set(translatePane, sourceEl.value);
+    else translateDrafts.delete(translatePane);
+    translatePane = null;
+    translatePhase = "compose";
+    translateVariants = [];
+    translateEl.classList.remove("show");
+    document.body.classList.remove("translating");
+    if (translateKey) translateKey.setAttribute("aria-pressed", "false");
+    if (focus) refocus();
+  };
+  toggleTranslate = () => {
+    if (!canTranslate || paneId === null) return;
+    if (translatePane === null) { openTranslate(); return; }
+    translateArmed.delete(translatePane);
+    closeTranslate(true);
+    toast("Translate Input off for this pane");
+  };
+  const connected = () => !!ws && ws.readyState === WebSocket.OPEN && !pendingPair;
+  const startTranslate = () => {
+    const text = sourceEl.value.trim();
+    if (!text || translatePhase !== "compose") return;
+    if (isPlainCommand(text)) { submitTranslated(text); return; }
+    if (!connected()) { renderTranslate("Not connected. Nothing was sent"); return; }
+    const id = ++translateRequest;
+    setPhase("translating");
+    translateTimer = setTimeout(() => {
+      if (id === translateRequest) setPhase("compose", "The Mac did not answer. Nothing was sent");
+    }, TRANSLATE_WAIT);
+    send({ type: "translate", id, pane_id: translatePane, text });
+  };
+  const onTranslated = (msg) => {
+    if (msg.id !== translateRequest || translatePhase !== "translating") return;
+    if (msg.error || !msg.variants?.length) {
+      setPhase("compose", (msg.error || "The model returned no usable translation") + ". Nothing was sent");
+      return;
+    }
+    translateVariants = msg.variants.map((variant) => ({ ...variant }));
+    translateIndex = 0;
+    englishEl.value = translateVariants[0].text;
+    setPhase("review");
+    englishEl.setSelectionRange(englishEl.value.length, englishEl.value.length);
+  };
+  const nextVariant = () => {
+    if (translatePhase !== "review" || translateVariants.length < 2) return;
+    // Keep hand edits while going through the wordings.
+    translateVariants[translateIndex].text = englishEl.value;
+    translateIndex = (translateIndex + 1) % translateVariants.length;
+    englishEl.value = translateVariants[translateIndex].text;
+    renderTranslate();
+    englishEl.setSelectionRange(englishEl.value.length, englishEl.value.length);
+  };
+  // The text stays here until Kaku says it is in the pane, so a dropped link
+  // loses nothing.
+  const submitTranslated = (text) => {
+    if (!text.trim() || translatePhase === "sending" || translatePhase === "translating") return;
+    if (!connected()) { renderTranslate("Not connected. Nothing was sent"); return; }
+    const id = ++translateRequest;
+    const resume = translatePhase;
+    setPhase("sending");
+    translateTimer = setTimeout(() => {
+      if (id === translateRequest) setPhase(resume, SUBMIT_UNKNOWN);
+    }, SUBMIT_WAIT);
+    send({ type: "submit", id, pane_id: translatePane, text });
+  };
+  const SUBMIT_UNKNOWN = "Kaku did not confirm it. Check the terminal before sending again";
+  const onSubmitted = (msg) => {
+    if (msg.id !== translateRequest || translatePane === null) return;
+    if (msg.error) { setPhase(translateVariants.length ? "review" : "compose", msg.error + ". Nothing was sent"); return; }
+    sourceEl.value = "";
+    closeTranslate(true);
+  };
+  translateDropped = () => {
+    if (translatePane === null) return;
+    if (translatePhase === "translating") setPhase("compose", "The connection dropped. Nothing was sent");
+    else if (translatePhase === "sending") setPhase(translateVariants.length ? "review" : "compose", SUBMIT_UNKNOWN);
+  };
+  sourceEl.addEventListener("input", () => {
+    // Editing the text makes an answer on its way stale.
+    if (translatePhase === "translating") { translateRequest++; setPhase("compose"); }
+    else renderTranslate();
+  });
+  englishEl.addEventListener("input", () => fitField(englishEl));
+  window.addEventListener("resize", () => { if (translatePane !== null) { fitField(sourceEl); fitField(englishEl); } });
+  translateEl.addEventListener("keydown", (ev) => {
+    // Enter and Esc belong to the input method while it composes.
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const plain = !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey;
+    let run = null;
+    if (ev.key === "Enter" && ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) run = () => submitTranslated(sourceEl.value);
+    // The browser adds Shift+Enter's line itself; Kaku's Cmd+Enter is one too.
+    else if (ev.key === "Enter" && ev.metaKey && !ev.shiftKey && !ev.altKey && !ev.ctrlKey) run = () => openTranslate("\n");
+    else if (ev.key === "Enter" && plain) run = () => (translatePhase === "review" ? submitTranslated(englishEl.value) : startTranslate());
+    else if (ev.key === "Tab" && plain) run = nextVariant;
+    else if (ev.key === "Escape" && plain) run = () => {
+      if (translatePhase === "compose") closeTranslate(true);
+      else if (translatePhase !== "sending") { translateRequest++; backToSource(); }
+    };
+    // An empty buffer has nothing to delete, so Backspace leaves it.
+    else if (ev.key === "Backspace" && plain && translatePhase === "compose" && !sourceEl.value) run = () => closeTranslate(true);
+    if (!run) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!ev.repeat || ev.metaKey) run();
+  });
+  const isTranslateKey = (ev) => ev.code === "KeyE" && !ev.altKey &&
+    (IS_MAC ? ev.metaKey && !ev.ctrlKey && !ev.shiftKey : ev.ctrlKey && ev.shiftKey && !ev.metaKey);
+  window.addEventListener("keydown", (ev) => {
+    if (!canTranslate || !isTranslateKey(ev) || dialogEl.classList.contains("show")) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!ev.repeat) toggleTranslate();
   }, true);
 
   // Send files to the Mac: drop them on the terminal or paste an image. Each
@@ -3841,6 +4134,8 @@
     else if (msg.type === "notify") onNotify(msg);
     else if (msg.type === "image") onImage(msg);
     else if (msg.type === "found") onFound(msg);
+    else if (msg.type === "translated") onTranslated(msg);
+    else if (msg.type === "submitted") onSubmitted(msg);
     else if (msg.type === "history") onHistory(msg);
     else if (msg.type.startsWith("file_")) onFile(msg);
     else if (msg.type === "paths_exist") pathQuestions.get(msg.id)?.(msg.exists);
@@ -3852,6 +4147,7 @@
       if (msg.pane_id !== paneId) return;
       const gone = paneId;
       snapshots.delete(gone);
+      closeTranslate();
       tabId = null;
       paneId = null;
       onTabs(authoritativeTabs.filter((t) => t.pane_id !== gone));
@@ -4123,6 +4419,7 @@
       clearTimeout(handshakeTimer);
       stopScrolling();
       closePast();
+      translateDropped();
       const wasPending = pendingPair;
       pendingPair = false;
       if (!relay && (ev.code === 4403 || ev.code === 1008)) {

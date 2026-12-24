@@ -95,6 +95,7 @@ pub mod spawn;
 pub mod tab_rename;
 mod title_format;
 mod touch;
+mod translate_input;
 pub mod webgpu;
 mod wrapped_link;
 
@@ -849,6 +850,11 @@ pub struct PaneState {
     pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
     /// The pane's visible seqno when its output last repainted the window.
     last_output_visible_seqno: Option<SequenceNo>,
+    /// Translate Input is on: an input method composition over an agent CLI
+    /// opens its buffer.
+    translate_armed: bool,
+    /// Unsent Translate Input text, kept while its buffer is closed.
+    translate_draft: String,
 }
 
 /// The tab and pane index to jump to: the first pane that wants
@@ -2334,6 +2340,7 @@ impl TermWindow {
                     log::trace!("DeadKeyStatus now: {:?}", status);
                 }
                 self.keyboard.dead_key_status = status;
+                self.translate_input_composition_changed();
                 self.update_title();
                 // Ensure that we repaint so that any composing
                 // text is updated
@@ -5323,6 +5330,8 @@ impl TermWindow {
                     return Ok(PerformAssignmentResult::Handled);
                 } else if name == "kaku-ai-chat" {
                     ai_chat::toggle_overlay(self, pane);
+                } else if name == translate_input::EVENT_NAME {
+                    self.show_translate_input(pane);
                 } else if name == "update-kaku" || name == "run-kaku-update" {
                     crate::frontend::check_for_updates_from_menu();
                 } else if name == "restart-to-update" {

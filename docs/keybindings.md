@@ -71,6 +71,7 @@
 | Open Command Palette | `Cmd + Shift + P` |
 | Open AI settings | `Cmd + Shift + A` |
 | Open AI Chat | `Cmd + L` |
+| Translate Input (write in any language, send English) | `Cmd + E` |
 | Apply Kaku Assistant suggestion | `Cmd + Shift + E` |
 | Restore previous window snapshot | `Cmd + Opt + Shift + T` |
 | Open lazygit | `Cmd + Shift + G` |

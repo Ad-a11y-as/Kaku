@@ -5,8 +5,12 @@
 
 use crate::frontend::front_end;
 use crate::termwindow::TermWindowNotif;
+use crate::translate_input;
 use config::keyassignment::{KeyAssignment, SpawnTabDomain};
-use kaku_remote::{claim_tab_size_on_gui_thread, set_tab_action_handler, TabAction};
+use kaku_remote::{
+    claim_tab_size_on_gui_thread, set_tab_action_handler, set_translate_handler, TabAction,
+    Translation,
+};
 use mux::pane::PaneId;
 use mux::Mux;
 use std::sync::Arc;
@@ -15,6 +19,23 @@ use window::WindowOps;
 pub fn register() {
     set_tab_action_handler(Arc::new(|action: TabAction| {
         promise::spawn::spawn_into_main_thread(async move { perform(action) }).detach();
+    }));
+    set_translate_handler(Arc::new(|text: &str| {
+        if text.chars().count() > translate_input::MAX_SOURCE_CHARS {
+            return Err(format!(
+                "Text is over {} characters",
+                translate_input::MAX_SOURCE_CHARS
+            ));
+        }
+        let variants = translate_input::translate(text)?;
+        Ok(variants
+            .into_iter()
+            .map(|variant| Translation {
+                text: variant.text,
+                phrase: variant.phrase,
+                note: variant.note,
+            })
+            .collect())
     }));
 }
 

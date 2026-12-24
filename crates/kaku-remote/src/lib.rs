@@ -29,8 +29,8 @@ pub use share::{
 };
 pub use web::{
     claim_tab_size_on_gui_thread, publish_agent_title, publish_tab_title, release_web_size,
-    set_ai_chat_open, set_tab_action_handler, tab_is_web_sized, window_relayout_resizes_tab,
-    TabAction, TabActionHandler,
+    set_ai_chat_open, set_tab_action_handler, set_translate_handler, tab_is_web_sized,
+    window_relayout_resizes_tab, TabAction, TabActionHandler, TranslateHandler, Translation,
 };
 
 // ── Token ─────────────────────────────────────────────────────────────────────
@@ -70,6 +70,9 @@ struct ConfigInfo {
     /// The page may check its screen with `Verify::digest` and send rows
     /// only when asked (`verify_rows`); an older Kaku needs the rows.
     verify_digest: bool,
+    /// This Kaku answers `Translate` and `Submit`, so the page may offer its
+    /// translate buffer; an older one ignores both.
+    translate: bool,
     font_size: f64,
     line_height: f64,
     copy_on_select: bool,
@@ -142,6 +145,7 @@ fn config_info() -> ConfigInfo {
         font_files: page_fonts.files,
         direct: true,
         verify_digest: true,
+        translate: web::can_translate(),
         font_size: cfg.font_size,
         line_height: cfg.line_height,
         copy_on_select: cfg.copy_on_select,
