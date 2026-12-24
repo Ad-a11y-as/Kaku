@@ -287,6 +287,12 @@ mod imp {
                 other => bail!("invalid KAKU_UPDATE_PROVIDER `{}`", other),
             };
         }
+        if !config::FOLLOWS_OFFICIAL_RELEASES {
+            bail!(
+                "this is a modified Kaku, and updating would replace it with the official release. \
+                 To do that anyway, run `KAKU_UPDATE_PROVIDER=direct kaku update`"
+            );
+        }
 
         let exe = std::env::current_exe().context("resolve current executable path")?;
         let mut should_probe_brew = path_is_or_points_to_caskroom(&exe);

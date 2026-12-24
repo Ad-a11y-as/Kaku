@@ -12,6 +12,11 @@ pub fn assign_version_info(version: &'static str, triple: &'static str) {
     }
 }
 
+/// Whether this build may replace itself with the official Kaku release. Off
+/// here: this is a modified Kaku, and an update would silently drop its
+/// changes. `KAKU_UPDATE_PROVIDER=direct kaku update` still does it on purpose.
+pub const FOLLOWS_OFFICIAL_RELEASES: bool = false;
+
 pub fn wezterm_version() -> &'static str {
     VERSION
         .get()

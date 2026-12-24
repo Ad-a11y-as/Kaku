@@ -313,6 +313,8 @@ config.send_composed_key_when_right_alt_is_pressed = true  -- default: right = C
 
 ## Updates
 
+This modified build does not check for or install official releases, since one would replace its changes. To switch to the official Kaku, run `KAKU_UPDATE_PROVIDER=direct kaku update`. The rest of this section describes official builds.
+
 Kaku checks GitHub for new releases in the background (enabled by default) and quietly downloads a newer version when it finds one. It never installs on its own: it shows a notification, and clicking it asks you to confirm first, since applying an update closes every window and stops running tasks.
 
 Turn off background checks entirely:

@@ -58,6 +58,9 @@ fn staged_meta_path() -> PathBuf {
 
 /// Returns info about a staged update if one is present, verified, and not expired.
 pub fn staged_update_available() -> Option<StagedUpdateInfo> {
+    if !config::FOLLOWS_OFFICIAL_RELEASES {
+        return None;
+    }
     let meta_path = staged_meta_path();
     let content = std::fs::read_to_string(&meta_path).ok()?;
     let info: StagedUpdateInfo = match serde_json::from_str(&content) {
@@ -766,6 +769,9 @@ pub fn start_update_checker() {
         // Check if we just completed an update and show notification
         check_update_completed();
 
+        if !config::FOLLOWS_OFFICIAL_RELEASES {
+            return;
+        }
         std::thread::Builder::new()
             .name("update_checker".into())
             .spawn(update_checker)
