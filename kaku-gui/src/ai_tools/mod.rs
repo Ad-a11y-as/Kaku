@@ -197,6 +197,7 @@ mod tests {
             api_mode: ApiMode::ChatCompletions,
             auth_type: "api_key".to_string(),
             chat_tools_enabled: false,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,

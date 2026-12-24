@@ -908,6 +908,7 @@ mod interaction_tests {
             api_mode: crate::ai_client::ApiMode::Responses,
             auth_type: "api_key".into(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,

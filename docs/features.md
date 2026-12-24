@@ -56,6 +56,7 @@ The config lives at `~/.config/kaku/assistant.toml`:
 | `web_search_api_key` | API key for the selected search backend |
 | `web_fetch_script` | Optional custom URL-to-Markdown fetch script |
 | `chat_tools_enabled` | Set to `false` to disable tool calling for chat providers without tool support |
+| `thinking` | Set to `false` to send `thinking: {"type": "disabled"}` with Chat Completions requests, for models such as DeepSeek that otherwise reason before answering. Leave it out for providers without that field |
 | `auth_type` | Advanced auth mode, e.g. `api_key` or `codex` |
 | `memory_curator_model` | Optional cheaper model for background memory curation |
 

@@ -450,6 +450,26 @@ impl AiClient {
         Ok(req.headers(headers))
     }
 
+    fn chat_completions_body(
+        &self,
+        model: &str,
+        messages: &[ApiMessage],
+        tools: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages.iter().map(|m| m.0.clone()).collect::<Vec<_>>(),
+            "stream": true,
+        });
+        if !tools.is_empty() && self.config.chat_tools_enabled {
+            body["tools"] = serde_json::Value::Array(tools.to_vec());
+        }
+        if !self.config.thinking {
+            body["thinking"] = serde_json::json!({"type": "disabled"});
+        }
+        body
+    }
+
     /// Single chat step with optional tool support.
     ///
     /// Streams text tokens via `on_token`. If the model responds by requesting
@@ -487,14 +507,7 @@ impl AiClient {
 
         let url = format!("{}/chat/completions", self.config.base_url);
 
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages.iter().map(|m| m.0.clone()).collect::<Vec<_>>(),
-            "stream": true,
-        });
-        if !tools.is_empty() && self.config.chat_tools_enabled {
-            body["tools"] = serde_json::Value::Array(tools.to_vec());
-        }
+        let body = self.chat_completions_body(model, messages, tools);
 
         let req = self
             .client
@@ -986,6 +999,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "codex".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1230,6 +1244,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "api_key".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: true,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1349,6 +1364,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "codex".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1439,6 +1455,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "codex".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1515,6 +1532,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "codex".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1618,6 +1636,7 @@ mod tests {
             api_mode: ApiMode::Responses,
             auth_type: "codex".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1707,6 +1726,7 @@ mod tests {
             api_mode: ApiMode::ChatCompletions,
             auth_type: "api_key".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1747,6 +1767,7 @@ mod tests {
             api_mode: ApiMode::ChatCompletions,
             auth_type: "api_key".to_string(),
             chat_tools_enabled: true,
+            thinking: true,
             native_web_search: false,
             web_search_provider: None,
             web_search_api_key: None,
@@ -1757,6 +1778,24 @@ mod tests {
 
         let client = AiClient::new_with_timeout(config, std::time::Duration::from_millis(100));
         assert_eq!(client.max_request_attempts, 1);
+    }
+
+    #[test]
+    fn thinking_is_sent_only_when_turned_off() {
+        for (toml, sent) in [
+            ("", serde_json::Value::Null),
+            ("thinking = true\n", serde_json::Value::Null),
+            (
+                "thinking = false\n",
+                serde_json::json!({"type": "disabled"}),
+            ),
+        ] {
+            let raw = format!("api_key = \"k\"\nmodel = \"m\"\n{toml}");
+            let config = AssistantConfig::parse(&raw, std::path::Path::new("assistant.toml"))
+                .expect("parse config");
+            let body = AiClient::new(config).chat_completions_body("m", &[], &[]);
+            assert_eq!(body["thinking"], sent, "{toml:?}");
+        }
     }
 
     #[test]

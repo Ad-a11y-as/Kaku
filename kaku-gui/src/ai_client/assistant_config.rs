@@ -62,6 +62,10 @@ pub struct AssistantConfig {
     /// Set `chat_tools_enabled = false` in assistant.toml for providers that do not
     /// support function calling (e.g. some Kimi or local-model variants).
     pub chat_tools_enabled: bool,
+    /// `thinking = false` asks a Chat Completions provider to answer without a
+    /// reasoning pass. Nothing is sent otherwise: providers that do not know
+    /// the field may reject the request.
+    pub thinking: bool,
     /// Enable the provider-hosted Responses `web_search` tool. This does not
     /// require `web_search_provider` or `web_search_api_key`.
     pub native_web_search: bool,
@@ -95,7 +99,7 @@ impl AssistantConfig {
         Self::parse(&raw, &path)
     }
 
-    fn parse(raw: &str, path: &std::path::Path) -> Result<Self> {
+    pub(super) fn parse(raw: &str, path: &std::path::Path) -> Result<Self> {
         let parsed: toml::Value = raw.parse().context("Invalid assistant.toml")?;
 
         let auth_type = parsed
@@ -190,6 +194,11 @@ impl AssistantConfig {
 
         let provider = detect_provider_with_auth(&base_url, &auth_type).to_string();
 
+        let thinking = parsed
+            .get("thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
         let chat_tools_enabled = parsed
             .get("chat_tools_enabled")
             .and_then(|v| v.as_bool())
@@ -239,6 +248,7 @@ impl AssistantConfig {
             api_mode,
             auth_type,
             chat_tools_enabled,
+            thinking,
             native_web_search,
             web_search_provider,
             web_search_api_key,
