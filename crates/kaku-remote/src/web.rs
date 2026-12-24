@@ -205,21 +205,10 @@ fn dispatch_tab_action(action: TabAction) {
     }
 }
 
-/// One English wording of a text the page asked to translate.
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct Translation {
-    pub text: String,
-    /// A phrase from `text` worth learning, and a note on it in the reader's
-    /// own language; both may be empty.
-    pub phrase: String,
-    pub note: String,
-}
-
 /// Translates a text with the model set up on this Mac, or says in a short
 /// sentence why not. It blocks on the network. The model and its key stay
-/// here: the page sends the text and gets the wordings.
-pub type TranslateHandler =
-    Arc<dyn Fn(&str) -> Result<Vec<Translation>, String> + Send + Sync + 'static>;
+/// here: the page sends the text and gets the English.
+pub type TranslateHandler = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static>;
 
 static TRANSLATE_HANDLER: OnceLock<TranslateHandler> = OnceLock::new();
 
@@ -841,10 +830,11 @@ enum WebServerMsg<'a> {
         pane_id: usize,
     },
     Pong,
-    /// The answer to `Translate`: wordings, or why there are none.
+    /// The answer to `Translate`: the English, or why there is none.
     Translated {
         id: u32,
-        variants: &'a [Translation],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<&'a str>,
     },
@@ -2977,7 +2967,7 @@ pub(crate) async fn run_session(
     let (previews_ready, mut previews_done) = mpsc::channel::<(u32, Result<Vec<u8>, String>)>(4);
     let mut previewing: HashSet<u32> = HashSet::new();
     let (translation_ready, mut translations) =
-        mpsc::channel::<(u32, Result<Vec<Translation>, String>)>(MAX_TRANSLATIONS);
+        mpsc::channel::<(u32, Result<String, String>)>(MAX_TRANSLATIONS);
     let mut translating = 0usize;
     let mut next_render = tokio::time::Instant::now();
     let mut idle = tokio::time::interval(IDLE_REFRESH);
@@ -3102,7 +3092,7 @@ pub(crate) async fn run_session(
                         }
                     }
                     let error = refused.unwrap_or("Translation is not available");
-                    let Some(json) = encode(&WebServerMsg::Translated { id, variants: &[], error: Some(error) }) else { continue };
+                    let Some(json) = encode(&WebServerMsg::Translated { id, text: None, error: Some(error) }) else { continue };
                     if outbox.send(json).await.is_err() {
                         break;
                     }
@@ -3324,11 +3314,11 @@ pub(crate) async fn run_session(
             done = translations.recv() => {
                 let Some((id, made)) = done else { continue };
                 translating = translating.saturating_sub(1);
-                let (variants, error) = match &made {
-                    Ok(variants) => (variants.as_slice(), None),
-                    Err(error) => (&[][..], Some(error.as_str())),
+                let (text, error) = match &made {
+                    Ok(text) => (Some(text.as_str()), None),
+                    Err(error) => (None, Some(error.as_str())),
                 };
-                let Some(json) = encode(&WebServerMsg::Translated { id, variants, error }) else { continue };
+                let Some(json) = encode(&WebServerMsg::Translated { id, text, error }) else { continue };
                 if outbox.send(json).await.is_err() {
                     break;
                 }
@@ -4112,19 +4102,14 @@ mod tests {
                 ..
             }
         ));
-        let variants = [Translation {
-            text: "Fix it.".into(),
-            phrase: String::new(),
-            note: String::new(),
-        }];
         assert_eq!(
             encode(&WebServerMsg::Translated {
                 id: 4,
-                variants: &variants,
+                text: Some("Fix it."),
                 error: None
             })
             .unwrap(),
-            r#"{"type":"translated","id":4,"variants":[{"text":"Fix it.","phrase":"","note":""}]}"#
+            r#"{"type":"translated","id":4,"text":"Fix it."}"#
         );
         assert_eq!(
             encode(&WebServerMsg::Submitted {

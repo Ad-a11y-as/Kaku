@@ -9,7 +9,6 @@ use crate::translate_input;
 use config::keyassignment::{KeyAssignment, SpawnTabDomain};
 use kaku_remote::{
     claim_tab_size_on_gui_thread, set_tab_action_handler, set_translate_handler, TabAction,
-    Translation,
 };
 use mux::pane::PaneId;
 use mux::Mux;
@@ -27,15 +26,7 @@ pub fn register() {
                 translate_input::MAX_SOURCE_CHARS
             ));
         }
-        let variants = translate_input::translate(text)?;
-        Ok(variants
-            .into_iter()
-            .map(|variant| Translation {
-                text: variant.text,
-                phrase: variant.phrase,
-                note: variant.note,
-            })
-            .collect())
+        translate_input::translate(text)
     }));
 }
 

@@ -152,10 +152,7 @@ async function translatePage(t, options = {}, agent = { program: 'claude', topic
 const source = p => p.locator('#translate [data-field="source"]');
 const english = p => p.locator('#translate [data-field="english"]');
 const status = p => p.locator('#translate .status');
-const VARIANTS = [
-  { text: 'Find out why this test fails.', phrase: 'find out why', note: '查明原因' },
-  { text: 'Track down this test failure.', phrase: '', note: '' },
-];
+const ENGLISH = 'Find out why this test fails.';
 
 test('translate buffer sends only the confirmed English, to the pane it was opened for', async t => {
   const { p, errors } = await translatePage(t);
@@ -166,19 +163,16 @@ test('translate buffer sends only the confirmed English, to the pane it was open
   const asked = await lastSent(p, 'translate');
   assert.deepEqual({ ...asked, id: 0 }, { type: 'translate', id: 0, pane_id: 1, text: '查一下测试为什么失败' });
   // An answer to some other request changes nothing.
-  await reply(p, { type: 'translated', id: asked.id + 7, variants: VARIANTS });
+  await reply(p, { type: 'translated', id: asked.id + 7, text: ENGLISH });
   assert.equal(await english(p).isVisible(), false);
-  await reply(p, { type: 'translated', id: asked.id, variants: VARIANTS });
-  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
-  assert.match(await p.locator('#translate .note').innerText(), /find out why\s*查明原因/);
+  await reply(p, { type: 'translated', id: asked.id, text: ENGLISH });
+  assert.equal(await english(p).inputValue(), ENGLISH);
   await p.keyboard.type(' Thanks');
   await p.keyboard.press('Tab');
-  assert.equal(await english(p).inputValue(), VARIANTS[1].text);
-  await p.keyboard.press('Tab');
-  assert.equal(await english(p).inputValue(), VARIANTS[0].text + ' Thanks');
+  assert.equal(await english(p).inputValue(), ENGLISH + ' Thanks');
   await p.keyboard.press('Enter');
   const sent = await lastSent(p, 'submit');
-  assert.deepEqual({ ...sent, id: 0 }, { type: 'submit', id: 0, pane_id: 1, text: VARIANTS[0].text + ' Thanks' });
+  assert.deepEqual({ ...sent, id: 0 }, { type: 'submit', id: 0, pane_id: 1, text: ENGLISH + ' Thanks' });
   // It stays until Kaku has it, and a second Enter does not send it twice.
   await p.keyboard.press('Enter');
   assert.equal((await sentOf(p, 'submit')).length, 1);
@@ -235,25 +229,25 @@ test('translate buffer keeps the text when a translation, a send or the link fai
   await p.keyboard.press('Meta+e');
   await p.keyboard.insertText('直して');
   await p.keyboard.press('Enter');
-  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: [], error: 'No model is set up' });
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, error: 'No model is set up' });
   assert.equal(await status(p).innerText(), 'No model is set up. Nothing was sent');
   assert.equal(await source(p).inputValue(), '直して');
   // Editing while a request runs makes its answer stale.
   await p.keyboard.press('Enter');
   const stale = await lastSent(p, 'translate');
   await p.keyboard.insertText('ね');
-  await reply(p, { type: 'translated', id: stale.id, variants: VARIANTS });
+  await reply(p, { type: 'translated', id: stale.id, text: ENGLISH });
   assert.equal(await english(p).isVisible(), false);
   await p.keyboard.press('Enter');
-  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: VARIANTS });
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, text: ENGLISH });
   await p.keyboard.press('Enter');
   await reply(p, { type: 'submitted', id: (await lastSent(p, 'submit')).id, error: 'The program is asking for a password' });
   assert.match(await status(p).innerText(), /password\. Nothing was sent/);
-  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
+  assert.equal(await english(p).inputValue(), ENGLISH);
   await p.keyboard.press('Enter');
   await p.evaluate(() => connections.at(-1).close(1006));
   assert.match(await status(p).innerText(), /Check the terminal before sending again/);
-  assert.equal(await english(p).inputValue(), VARIANTS[0].text);
+  assert.equal(await english(p).inputValue(), ENGLISH);
   assert.deepEqual(errors, []);
 });
 
@@ -288,15 +282,14 @@ test('translate buffer works by touch and stays inside a phone screen', async t 
   await p.keyboard.insertText('このテストがなぜ失敗するのか調べて、できるだけ小さい変更で直してください。'.repeat(3));
   const button = name => p.locator('#translate .actions button', { hasText: name });
   await button(/^Translate/).tap();
-  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, variants: VARIANTS });
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, text: ENGLISH });
   const box = await p.locator('#translate .box').boundingBox();
   const keys = await p.locator('#keys').boundingBox();
   assert.ok(box.x >= 0 && box.x + box.width <= 375 && box.y >= 0 && box.y + box.height <= keys.y, JSON.stringify({ box, keys }));
-  await button('Rephrase').tap();
-  assert.equal(await english(p).inputValue(), VARIANTS[1].text);
+  assert.equal(await english(p).inputValue(), ENGLISH);
   if (process.env.KAKU_TRANSLATE_SHOTS) await p.screenshot({ path: process.env.KAKU_TRANSLATE_SHOTS + '/phone.png' });
   await button(/^Send↩/).tap();
-  assert.equal((await lastSent(p, 'submit')).text, VARIANTS[1].text);
+  assert.equal((await lastSent(p, 'submit')).text, ENGLISH);
   assert.deepEqual(errors, []);
 });
 

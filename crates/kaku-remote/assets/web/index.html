@@ -251,9 +251,7 @@
   #translate textarea { display: block; width: 100%; box-sizing: border-box; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; outline: none; resize: none; background: transparent; color: inherit; font: inherit; caret-color: var(--dot, #daae76); }
   #translate textarea::placeholder { color: var(--muted); opacity: 0.7; }
   #translate textarea[readonly] { color: var(--muted); }
-  #translate .note, #translate .status, #translate .actions { grid-column: 2; }
-  #translate .note { color: var(--muted); }
-  #translate .note b { margin-right: 1ch; color: var(--dot, #daae76); font-weight: 400; }
+  #translate .status, #translate .actions { grid-column: 2; }
   #translate .status { color: var(--dot, #daae76); overflow-wrap: anywhere; }
   #translate [hidden] { display: none; }
   #translate .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -317,7 +315,6 @@
 <div id="translate" role="group" aria-label="Translate input"><div class="box">
   <span class="tag" data-tag="source"></span><textarea data-field="source" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Text to translate" placeholder="Write in any language"></textarea>
   <span class="tag" data-tag="english" hidden>EN</span><textarea data-field="english" rows="1" spellcheck="false" autocomplete="off" aria-label="English to send" hidden></textarea>
-  <div class="note" hidden><b></b><span></span></div>
   <div class="status" role="status" hidden></div>
   <div class="actions"></div>
 </div></div>
@@ -3350,7 +3347,7 @@
 
   // Translate buffer: write in any language, read and edit the English, send
   // that. It follows the Mac's own (kaku-gui termwindow/translate_input.rs):
-  // Enter translates, Enter again sends, Tab rephrases, Esc steps back, and
+  // Enter translates, Enter again sends, Esc steps back, and
   // once opened in a pane, text an input method commits to an agent there
   // opens it again. The model runs on the Mac; this page never sees its key.
   const translateEl = document.getElementById("translate");
@@ -3359,8 +3356,8 @@
   const englishEl = translatePart('[data-field="english"]');
   // "compose", "translating", "review" or "sending".
   let translatePhase = "compose";
-  let translateVariants = [];
-  let translateIndex = 0;
+  // The English on screen is a finished translation, not a leftover.
+  let translated = false;
   let translateRequest = 0;
   let translateTimer = 0;
   // An answer that never comes: the Mac's own request ends at 30 s.
@@ -3389,7 +3386,6 @@
     ];
     if (translatePhase === "review") return [
       translateAction("Send", "↩", () => submitTranslated(englishEl.value), { main: true }),
-      ...(translateVariants.length > 1 ? [translateAction("Rephrase", "Tab", nextVariant)] : []),
       original,
       translateAction("Edit source", "Esc", backToSource),
     ];
@@ -3400,17 +3396,12 @@
     ];
   };
   const renderTranslate = (status = "") => {
-    const review = translatePhase === "review" || (translatePhase === "sending" && translateVariants.length > 0);
+    const review = translatePhase === "review" || (translatePhase === "sending" && translated);
     const sending = translatePhase === "sending";
     translatePart('[data-tag="source"]').textContent = languageTag(sourceEl.value);
     sourceEl.readOnly = review || sending;
     englishEl.readOnly = sending;
     englishEl.hidden = translatePart('[data-tag="english"]').hidden = !review;
-    const variant = review ? translateVariants[translateIndex] : null;
-    const note = translatePart(".note");
-    note.hidden = !(variant && (variant.phrase || variant.note));
-    note.querySelector("b").textContent = variant ? variant.phrase : "";
-    note.querySelector("span").textContent = variant ? variant.note : "";
     const statusEl = translatePart(".status");
     statusEl.textContent = status;
     statusEl.hidden = !status;
@@ -3436,7 +3427,7 @@
   const setPhase = (phase, status = "") => {
     clearTimeout(translateTimer);
     translatePhase = phase;
-    if (phase === "compose") translateVariants = [];
+    if (phase === "compose") translated = false;
     renderTranslate(status);
     if (translatePane !== null) translateField().focus();
   };
@@ -3470,7 +3461,7 @@
     else translateDrafts.delete(translatePane);
     translatePane = null;
     translatePhase = "compose";
-    translateVariants = [];
+    translated = false;
     translateEl.classList.remove("show");
     document.body.classList.remove("translating");
     if (translateKey) translateKey.setAttribute("aria-pressed", "false");
@@ -3498,23 +3489,13 @@
   };
   const onTranslated = (msg) => {
     if (msg.id !== translateRequest || translatePhase !== "translating") return;
-    if (msg.error || !msg.variants?.length) {
-      setPhase("compose", (msg.error || "The model returned no usable translation") + ". Nothing was sent");
+    if (msg.error || !msg.text) {
+      setPhase("compose", (msg.error || "The model returned no translation") + ". Nothing was sent");
       return;
     }
-    translateVariants = msg.variants.map((variant) => ({ ...variant }));
-    translateIndex = 0;
-    englishEl.value = translateVariants[0].text;
+    translated = true;
+    englishEl.value = msg.text;
     setPhase("review");
-    englishEl.setSelectionRange(englishEl.value.length, englishEl.value.length);
-  };
-  const nextVariant = () => {
-    if (translatePhase !== "review" || translateVariants.length < 2) return;
-    // Keep hand edits while going through the wordings.
-    translateVariants[translateIndex].text = englishEl.value;
-    translateIndex = (translateIndex + 1) % translateVariants.length;
-    englishEl.value = translateVariants[translateIndex].text;
-    renderTranslate();
     englishEl.setSelectionRange(englishEl.value.length, englishEl.value.length);
   };
   // The text stays here until Kaku says it is in the pane, so a dropped link
@@ -3533,14 +3514,14 @@
   const SUBMIT_UNKNOWN = "Kaku did not confirm it. Check the terminal before sending again";
   const onSubmitted = (msg) => {
     if (msg.id !== translateRequest || translatePane === null) return;
-    if (msg.error) { setPhase(translateVariants.length ? "review" : "compose", msg.error + ". Nothing was sent"); return; }
+    if (msg.error) { setPhase(translated ? "review" : "compose", msg.error + ". Nothing was sent"); return; }
     sourceEl.value = "";
     closeTranslate(true);
   };
   translateDropped = () => {
     if (translatePane === null) return;
     if (translatePhase === "translating") setPhase("compose", "The connection dropped. Nothing was sent");
-    else if (translatePhase === "sending") setPhase(translateVariants.length ? "review" : "compose", SUBMIT_UNKNOWN);
+    else if (translatePhase === "sending") setPhase(translated ? "review" : "compose", SUBMIT_UNKNOWN);
   };
   sourceEl.addEventListener("input", () => {
     // Editing the text makes an answer on its way stale.
@@ -3558,7 +3539,8 @@
     // The browser adds Shift+Enter's line itself; Kaku's Cmd+Enter is one too.
     else if (ev.key === "Enter" && ev.metaKey && !ev.shiftKey && !ev.altKey && !ev.ctrlKey) run = () => openTranslate("\n");
     else if (ev.key === "Enter" && plain) run = () => (translatePhase === "review" ? submitTranslated(englishEl.value) : startTranslate());
-    else if (ev.key === "Tab" && plain) run = nextVariant;
+    // Tab would move the focus out of the buffer.
+    else if (ev.key === "Tab" && plain) run = () => {};
     else if (ev.key === "Escape" && plain) run = () => {
       if (translatePhase === "compose") closeTranslate(true);
       else if (translatePhase !== "sending") { translateRequest++; backToSource(); }

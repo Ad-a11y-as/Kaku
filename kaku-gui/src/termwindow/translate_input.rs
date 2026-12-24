@@ -10,7 +10,7 @@
 use crate::termwindow::box_model::*;
 use crate::termwindow::modal::Modal;
 use crate::termwindow::{TermWindow, TermWindowNotif};
-use crate::translate_input::{self, Language, Variant, MAX_SOURCE_CHARS};
+use crate::translate_input::{self, Language, MAX_SOURCE_CHARS};
 use crate::utilsprites::RenderMetrics;
 use anyhow::Context;
 use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
@@ -209,13 +209,8 @@ impl Editor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Compose,
-    Translating {
-        request: u64,
-    },
-    Review {
-        variants: Vec<Variant>,
-        index: usize,
-    },
+    Translating { request: u64 },
+    Review,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,14 +242,14 @@ impl State {
 
     fn editor(&self) -> &Editor {
         match self.phase {
-            Phase::Review { .. } => &self.english,
+            Phase::Review => &self.english,
             _ => &self.source,
         }
     }
 
     fn editor_mut(&mut self) -> &mut Editor {
         match self.phase {
-            Phase::Review { .. } => &mut self.english,
+            Phase::Review => &mut self.english,
             _ => &mut self.source,
         }
     }
@@ -276,7 +271,7 @@ impl State {
     fn submit(&mut self) -> Action {
         match &self.phase {
             Phase::Translating { .. } => Action::None,
-            Phase::Review { .. } => Self::send(&self.english),
+            Phase::Review => Self::send(&self.english),
             Phase::Compose => {
                 let source = self.source.text.trim().to_string();
                 if source.is_empty() {
@@ -308,25 +303,15 @@ impl State {
         }
     }
 
-    fn next_variant(&mut self) {
-        if let Phase::Review { variants, index } = &mut self.phase {
-            // Keep hand edits when cycling through the alternatives.
-            variants[*index].text = std::mem::take(&mut self.english.text);
-            *index = (*index + 1) % variants.len();
-            self.english = Editor::new(variants[*index].text.clone());
-        }
-    }
-
-    fn finish(&mut self, request: u64, result: Result<Vec<Variant>, String>) {
+    fn finish(&mut self, request: u64, result: Result<String, String>) {
         if self.phase != (Phase::Translating { request }) {
             return;
         }
         match result {
-            Ok(variants) if !variants.is_empty() => {
-                self.english = Editor::new(variants[0].text.clone());
-                self.phase = Phase::Review { variants, index: 0 };
+            Ok(english) => {
+                self.english = Editor::new(english);
+                self.phase = Phase::Review;
             }
-            Ok(_) => self.phase = Phase::Compose,
             Err(message) => {
                 self.phase = Phase::Compose;
                 self.status = Some(format!("{message}. Nothing was sent"));
@@ -339,7 +324,6 @@ impl State {
             (KeyCode::Enter, KeyModifiers::NONE) => return self.submit(),
             (KeyCode::Enter, KeyModifiers::ALT) => return Self::send(&self.source),
             (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::SUPER) => self.insert("\n"),
-            (KeyCode::Tab, KeyModifiers::NONE) => self.next_variant(),
             (KeyCode::Escape, KeyModifiers::NONE) => {
                 if self.phase == Phase::Compose {
                     return Action::Close;
@@ -367,10 +351,7 @@ impl State {
                 "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc close"
             }
             Phase::Translating { .. } => "Translating…   Esc cancel",
-            Phase::Review { variants, .. } if variants.len() > 1 => {
-                "Enter send   Tab rephrase   Opt+Enter send original   Esc edit source"
-            }
-            Phase::Review { .. } => "Enter send   Opt+Enter send original   Esc edit source",
+            Phase::Review => "Enter send   Opt+Enter send original   Esc edit source",
         }
     }
 }
@@ -741,44 +722,21 @@ impl TranslateInput {
             }
         }
 
-        let mut line = |parts: &[(&str, LinearRgba)]| {
-            let text: String = parts.iter().map(|(text, _)| *text).collect();
-            let color_at = |idx: usize| {
-                let mut end = 0;
-                parts
-                    .iter()
-                    .find(|(text, _)| {
-                        end += text.chars().count();
-                        idx < end
-                    })
-                    .map_or(colors.muted, |(_, color)| *color)
-            };
-            let split = parts[0].0.chars().count();
-            for (start, end) in wrap(&text, text_cols) {
-                let mut kids = vec![Self::text(&font, " ".repeat(TAG_COLS), colors.muted)];
-                let middle = split.clamp(start, end);
-                for (from, to) in [(start, middle), (middle, end)] {
-                    if from < to {
-                        kids.push(Self::text(&font, slice(&text, from, to), color_at(from)));
-                    }
-                }
-                rows.push(Self::row(&font, kids));
+        let mut line = |text: &str, color: LinearRgba| {
+            for (start, end) in wrap(text, text_cols) {
+                rows.push(Self::row(
+                    &font,
+                    vec![
+                        Self::text(&font, " ".repeat(TAG_COLS), colors.muted),
+                        Self::text(&font, slice(text, start, end), color),
+                    ],
+                ));
             }
         };
-        if let Phase::Review { variants, index } = &state.phase {
-            let variant = &variants[*index];
-            if !variant.note.is_empty() {
-                let gap = if variant.phrase.is_empty() { "" } else { "  " };
-                line(&[
-                    (&format!("{}{gap}", variant.phrase), colors.accent),
-                    (&variant.note, colors.muted),
-                ]);
-            }
-        }
         if let Some(status) = &state.status {
-            line(&[(status, colors.accent)]);
+            line(status, colors.accent);
         }
-        line(&[(state.hints(), colors.muted)]);
+        line(state.hints(), colors.muted);
         drop(state);
 
         let element = Element::new(&font, ElementContent::Children(rows))
@@ -1077,13 +1035,6 @@ mod tests {
 
     const NONE: KeyModifiers = KeyModifiers::NONE;
 
-    fn variant(text: &str) -> Variant {
-        Variant {
-            text: text.to_string(),
-            ..Variant::default()
-        }
-    }
-
     fn type_text(state: &mut State, text: &str) {
         for c in text.chars() {
             assert_eq!(state.key(KeyCode::Char(c), NONE), Action::None);
@@ -1104,7 +1055,7 @@ mod tests {
         let request = translate(&mut state);
         // A second Enter while waiting must not send anything.
         assert_eq!(state.key(KeyCode::Enter, NONE), Action::None);
-        state.finish(request, Ok(vec![variant("Fix it"), variant("Repair it")]));
+        state.finish(request, Ok("Fix it".to_string()));
         type_text(&mut state, "!");
         assert_eq!(
             state.key(KeyCode::Enter, NONE),
@@ -1130,32 +1081,30 @@ mod tests {
         let first = translate(&mut state);
         type_text(&mut state, "ね");
         assert_eq!(state.phase, Phase::Compose);
-        state.finish(first, Ok(vec![variant("Fix it")]));
+        state.finish(first, Ok("Fix it".to_string()));
         assert_eq!(state.phase, Phase::Compose);
 
         let second = translate(&mut state);
         assert_eq!(state.key(KeyCode::Escape, NONE), Action::None);
-        state.finish(second, Ok(vec![variant("Fix it")]));
+        state.finish(second, Ok("Fix it".to_string()));
         assert_eq!(state.phase, Phase::Compose);
     }
 
     #[test]
-    fn tab_cycles_variants_and_keeps_edits() {
+    fn tab_neither_edits_nor_sends() {
         let mut state = State::new("直して".to_string());
         let request = translate(&mut state);
-        state.finish(request, Ok(vec![variant("Fix it"), variant("Repair it")]));
-        type_text(&mut state, " now");
-        state.key(KeyCode::Tab, NONE);
-        assert_eq!(state.english.text, "Repair it");
-        state.key(KeyCode::Tab, NONE);
-        assert_eq!(state.english.text, "Fix it now");
+        state.finish(request, Ok("Fix it".to_string()));
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        assert_eq!(state.english.text, "Fix it");
+        assert_eq!(state.phase, Phase::Review);
     }
 
     #[test]
     fn escape_steps_back_before_closing() {
         let mut state = State::new("直して".to_string());
         let request = translate(&mut state);
-        state.finish(request, Ok(vec![variant("Fix it")]));
+        state.finish(request, Ok("Fix it".to_string()));
         assert_eq!(state.key(KeyCode::Escape, NONE), Action::None);
         assert_eq!(state.editor().text, "直して");
         assert_eq!(state.key(KeyCode::Escape, NONE), Action::Close);
