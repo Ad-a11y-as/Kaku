@@ -251,7 +251,16 @@
   #translate textarea { display: block; width: 100%; box-sizing: border-box; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; outline: none; resize: none; background: transparent; color: inherit; font: inherit; caret-color: var(--dot, #daae76); }
   #translate textarea::placeholder { color: var(--muted); opacity: 0.7; }
   #translate textarea[readonly] { color: var(--muted); }
-  #translate .status, #translate .actions { grid-column: 2; }
+  #translate .breakdown, #translate .status, #translate .actions { grid-column: 2; min-width: 0; }
+  #translate .breakdown > div { margin: 6px 0 10px; }
+  #translate .pattern, #translate .chunks > span { overflow-wrap: anywhere; }
+  #translate .pattern b { margin-right: 2ch; }
+  #translate .breakdown b { color: var(--dot, #daae76); font-weight: 400; }
+  #translate .chunks { display: flex; flex-wrap: wrap; gap: 6px 2ch; margin-top: 4px; }
+  #translate .chunks b { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  #translate .chunks i, #translate .chunks small { display: block; font: inherit; }
+  #translate .chunks i { color: var(--role, #a98bea); }
+  #translate .chunks small { color: var(--muted); }
   #translate .status { color: var(--dot, #daae76); overflow-wrap: anywhere; }
   #translate [hidden] { display: none; }
   #translate .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -315,6 +324,7 @@
 <div id="translate" role="group" aria-label="Translate input"><div class="box">
   <span class="tag" data-tag="source"></span><textarea data-field="source" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Text to translate" placeholder="Write in any language"></textarea>
   <span class="tag" data-tag="english" hidden>EN</span><textarea data-field="english" rows="1" spellcheck="false" autocomplete="off" aria-label="English to send" hidden></textarea>
+  <div class="breakdown" hidden></div>
   <div class="status" role="status" hidden></div>
   <div class="actions"></div>
 </div></div>
@@ -2992,6 +3002,7 @@
     // Kaku's attention dot: gold on the dark theme, darker on the light one.
     const light = /^#fffcf0$/i.test(bar.background || "");
     root.setProperty("--dot", light ? "#AD8301" : "#daae76");
+    root.setProperty("--role", light ? "#5e409d" : "#a98bea");
     for (const [name, value] of [["--bar-bg", bar.background], ["--tab-active-bg", bar.active_bg], ["--tab-active-fg", bar.active_fg],
       ["--tab-fg", bar.inactive_fg], ["--tab-hover-bg", bar.hover_bg], ["--tab-hover-fg", bar.hover_fg]]) {
       if (value) root.setProperty(name, value);
@@ -3347,7 +3358,7 @@
 
   // Translate buffer: write in any language, read and edit the English, send
   // that. It follows the Mac's own (kaku-gui termwindow/translate_input.rs):
-  // Enter translates, Enter again sends, Esc steps back, and
+  // Enter translates, Enter again sends, Tab breaks the English down, Esc steps back, and
   // once opened in a pane, text an input method commits to an agent there
   // opens it again. The model runs on the Mac; this page never sees its key.
   const translateEl = document.getElementById("translate");
@@ -3359,6 +3370,12 @@
   // The English on screen is a finished translation, not a leftover.
   let translated = false;
   let translateRequest = 0;
+  // The breakdown of the English on screen: null, "loading" or its sentences.
+  // Only Tab asks for one, and changing the English drops it.
+  let breakdown = null;
+  let breakdownShown = true;
+  let breakdownRequest = 0;
+  let breakdownTimer = 0;
   let translateTimer = 0;
   // An answer that never comes: the Mac's own request ends at 30 s.
   const TRANSLATE_WAIT = 45000;
@@ -3386,6 +3403,7 @@
     ];
     if (translatePhase === "review") return [
       translateAction("Send", "↩", () => submitTranslated(englishEl.value), { main: true }),
+      translateAction(breakdown === null ? "Break down" : breakdown === "loading" ? "Cancel breakdown" : breakdownShown ? "Hide breakdown" : "Show breakdown", "Tab", toggleBreakdown),
       original,
       translateAction("Edit source", "Esc", backToSource),
     ];
@@ -3402,9 +3420,10 @@
     sourceEl.readOnly = review || sending;
     englishEl.readOnly = sending;
     englishEl.hidden = translatePart('[data-tag="english"]').hidden = !review;
+    renderBreakdown(review);
     const statusEl = translatePart(".status");
-    statusEl.textContent = status;
-    statusEl.hidden = !status;
+    statusEl.textContent = status || (breakdown === "loading" ? "Breaking down…" : "");
+    statusEl.hidden = !statusEl.textContent;
     const actions = translatePart(".actions");
     actions.textContent = "";
     for (const { label, key, run, main, disabled } of translateActions()) {
@@ -3423,11 +3442,68 @@
     fitField(sourceEl);
     if (review) fitField(englishEl);
   };
+  const renderBreakdown = (review) => {
+    const el = translatePart(".breakdown");
+    el.textContent = "";
+    el.hidden = !review || !breakdownShown || !Array.isArray(breakdown);
+    if (el.hidden) return;
+    const add = (parent, tag, text = "") => {
+      const child = document.createElement(tag);
+      child.textContent = text;
+      parent.append(child);
+      return child;
+    };
+    for (const { kind, pattern, chunks } of breakdown) {
+      const sentence = add(el, "div");
+      const head = add(sentence, "div");
+      head.className = "pattern";
+      add(head, "b", kind);
+      head.append(pattern);
+      const row = add(sentence, "div");
+      row.className = "chunks";
+      for (const { parts, role, meaning } of chunks) {
+        const chunk = add(row, "span");
+        for (const [text, verb] of parts) chunk.append(verb ? add(chunk, "b", text) : text);
+        add(chunk, "i", role);
+        add(chunk, "small", meaning);
+      }
+    }
+  };
+  const dropBreakdown = () => {
+    clearTimeout(breakdownTimer);
+    breakdownRequest++;
+    breakdown = null;
+  };
+  const toggleBreakdown = () => {
+    if (translatePhase !== "review") return;
+    if (Array.isArray(breakdown)) { breakdownShown = !breakdownShown; renderTranslate(); return; }
+    if (breakdown === "loading") { dropBreakdown(); renderTranslate(); return; }
+    const text = englishEl.value.trim();
+    if (!text) return;
+    if (!connected()) { renderTranslate("Not connected"); return; }
+    dropBreakdown();
+    const id = breakdownRequest;
+    breakdown = "loading";
+    breakdownShown = true;
+    breakdownTimer = setTimeout(() => {
+      if (id !== breakdownRequest) return;
+      dropBreakdown();
+      renderTranslate("The Mac did not answer");
+    }, TRANSLATE_WAIT);
+    send({ type: "break_down", id, pane_id: translatePane, text, source: sourceEl.value });
+    renderTranslate();
+  };
+  const onBrokenDown = (msg) => {
+    if (msg.id !== breakdownRequest || breakdown !== "loading") return;
+    dropBreakdown();
+    if (msg.sentences?.length) breakdown = msg.sentences;
+    renderTranslate(breakdown ? "" : msg.error || "The model returned no usable breakdown");
+  };
   translateField = () => translatePane === null ? null : englishEl.hidden ? sourceEl : englishEl;
   const setPhase = (phase, status = "") => {
     clearTimeout(translateTimer);
     translatePhase = phase;
-    if (phase === "compose") translated = false;
+    if (phase === "compose") { translated = false; dropBreakdown(); }
     renderTranslate(status);
     if (translatePane !== null) translateField().focus();
   };
@@ -3462,6 +3538,7 @@
     translatePane = null;
     translatePhase = "compose";
     translated = false;
+    dropBreakdown();
     translateEl.classList.remove("show");
     document.body.classList.remove("translating");
     if (translateKey) translateKey.setAttribute("aria-pressed", "false");
@@ -3522,13 +3599,14 @@
     if (translatePane === null) return;
     if (translatePhase === "translating") setPhase("compose", "The connection dropped. Nothing was sent");
     else if (translatePhase === "sending") setPhase(translated ? "review" : "compose", SUBMIT_UNKNOWN);
+    else if (breakdown === "loading") { dropBreakdown(); renderTranslate("The connection dropped"); }
   };
   sourceEl.addEventListener("input", () => {
     // Editing the text makes an answer on its way stale.
     if (translatePhase === "translating") { translateRequest++; setPhase("compose"); }
     else renderTranslate();
   });
-  englishEl.addEventListener("input", () => fitField(englishEl));
+  englishEl.addEventListener("input", () => { dropBreakdown(); renderTranslate(); });
   window.addEventListener("resize", () => { if (translatePane !== null) { fitField(sourceEl); fitField(englishEl); } });
   translateEl.addEventListener("keydown", (ev) => {
     // Enter and Esc belong to the input method while it composes.
@@ -3539,8 +3617,7 @@
     // The browser adds Shift+Enter's line itself; Kaku's Cmd+Enter is one too.
     else if (ev.key === "Enter" && ev.metaKey && !ev.shiftKey && !ev.altKey && !ev.ctrlKey) run = () => openTranslate("\n");
     else if (ev.key === "Enter" && plain) run = () => (translatePhase === "review" ? submitTranslated(englishEl.value) : startTranslate());
-    // Tab would move the focus out of the buffer.
-    else if (ev.key === "Tab" && plain) run = () => {};
+    else if (ev.key === "Tab" && plain) run = toggleBreakdown;
     else if (ev.key === "Escape" && plain) run = () => {
       if (translatePhase === "compose") closeTranslate(true);
       else if (translatePhase !== "sending") { translateRequest++; backToSource(); }
@@ -4117,6 +4194,7 @@
     else if (msg.type === "image") onImage(msg);
     else if (msg.type === "found") onFound(msg);
     else if (msg.type === "translated") onTranslated(msg);
+    else if (msg.type === "broken_down") onBrokenDown(msg);
     else if (msg.type === "submitted") onSubmitted(msg);
     else if (msg.type === "history") onHistory(msg);
     else if (msg.type.startsWith("file_")) onFile(msg);

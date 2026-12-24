@@ -8,7 +8,7 @@ use crate::termwindow::TermWindowNotif;
 use crate::translate_input;
 use config::keyassignment::{KeyAssignment, SpawnTabDomain};
 use kaku_remote::{
-    claim_tab_size_on_gui_thread, set_tab_action_handler, set_translate_handler, TabAction,
+    claim_tab_size_on_gui_thread, set_tab_action_handler, set_translator, TabAction, Translator,
 };
 use mux::pane::PaneId;
 use mux::Mux;
@@ -19,15 +19,27 @@ pub fn register() {
     set_tab_action_handler(Arc::new(|action: TabAction| {
         promise::spawn::spawn_into_main_thread(async move { perform(action) }).detach();
     }));
-    set_translate_handler(Arc::new(|text: &str| {
-        if text.chars().count() > translate_input::MAX_SOURCE_CHARS {
-            return Err(format!(
-                "Text is over {} characters",
-                translate_input::MAX_SOURCE_CHARS
-            ));
-        }
-        translate_input::translate(text)
-    }));
+    set_translator(Translator {
+        translate: |text| {
+            within_limit(text)?;
+            translate_input::translate(text)
+        },
+        break_down: |english, source| {
+            within_limit(english)?;
+            let sentences = translate_input::break_down(english, source)?;
+            serde_json::to_value(sentences).map_err(|err| err.to_string())
+        },
+    });
+}
+
+fn within_limit(text: &str) -> Result<(), String> {
+    if text.chars().count() > translate_input::MAX_SOURCE_CHARS {
+        return Err(format!(
+            "Text is over {} characters",
+            translate_input::MAX_SOURCE_CHARS
+        ));
+    }
+    Ok(())
 }
 
 fn perform(action: TabAction) {

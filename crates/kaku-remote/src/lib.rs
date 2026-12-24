@@ -29,8 +29,8 @@ pub use share::{
 };
 pub use web::{
     claim_tab_size_on_gui_thread, publish_agent_title, publish_tab_title, release_web_size,
-    set_ai_chat_open, set_tab_action_handler, set_translate_handler, tab_is_web_sized,
-    window_relayout_resizes_tab, TabAction, TabActionHandler, TranslateHandler,
+    set_ai_chat_open, set_tab_action_handler, set_translator, tab_is_web_sized,
+    window_relayout_resizes_tab, TabAction, TabActionHandler, Translator,
 };
 
 // ── Token ─────────────────────────────────────────────────────────────────────

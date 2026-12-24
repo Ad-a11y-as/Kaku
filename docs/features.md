@@ -96,14 +96,14 @@ The standalone CLI is intentionally simpler than the overlay: it streams plain t
 Press `Cmd + E` to write to the program in the active pane in any language and send it English instead. It is made for agent CLIs such as Claude Code, Codex, and pi, and works in any pane.
 
 1. Write in your own language and press Enter. The Simple Model from `kaku ai` translates it. Nothing reaches the program yet.
-2. Review the English under your text. Edit it in place if you want to.
+2. Review the English under your text. Edit it in place if you want to. Press Tab to break it down: the sentence pattern, the verbs, and each part with its role and meaning in the language you wrote in. Press Tab again to hide it.
 3. Press Enter again to send the English and submit it. Esc goes back to your text.
 
 `Shift + Enter` inserts a newline, and `Opt + Enter` sends your original text untranslated. A slash command in plain English letters, such as `/help`, is sent as typed.
 
 `Cmd + E` also turns Translate Input on for that pane: from then on, starting to type with an input method (Chinese, Japanese, Korean) while an agent CLI is running opens the buffer by itself. Plain keys still go straight to the agent, so its menus and shortcuts work as before. Press `Cmd + E` again with the buffer open to turn it off. Closing the buffer with Esc keeps your unsent text for the next time.
 
-Each translation sends the text in the buffer to the model you configured with a one-line instruction to translate it, and nothing else from the terminal. The buffer does not open at a local password prompt; over SSH, Kaku cannot detect one.
+Each translation sends the text in the buffer to the model you configured with a one-line instruction to translate it, and nothing else from the terminal. Pressing Tab sends the English in a second request; without it, no breakdown is requested. A breakdown comes from the model too, so it can mislabel a part. The buffer does not open at a local password prompt; over SSH, Kaku cannot detect one.
 
 The [remote access](#remote-access) page has the same buffer: `Cmd + E` on a Mac, `Ctrl + Shift + E` elsewhere, or Translate in the key row on a phone. Your Mac runs the translation, so the browser never gets the API key. The page has to come from a Kaku or a relay that includes it, and it opens by itself for an agent only while Agent Title is on.
 

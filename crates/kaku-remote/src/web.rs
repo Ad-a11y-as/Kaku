@@ -205,21 +205,27 @@ fn dispatch_tab_action(action: TabAction) {
     }
 }
 
-/// Translates a text with the model set up on this Mac, or says in a short
-/// sentence why not. It blocks on the network. The model and its key stay
-/// here: the page sends the text and gets the English.
-pub type TranslateHandler = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static>;
+/// Asks the model set up on this Mac, or says in a short sentence why not.
+/// Both block on the network. The model and its key stay here: the page sends
+/// the text and gets the answer.
+#[derive(Clone, Copy)]
+pub struct Translator {
+    pub translate: fn(&str) -> Result<String, String>,
+    /// The English and the text it came from, to the sentences the page
+    /// draws. This crate only passes them on.
+    pub break_down: fn(&str, &str) -> Result<serde_json::Value, String>,
+}
 
-static TRANSLATE_HANDLER: OnceLock<TranslateHandler> = OnceLock::new();
+static TRANSLATOR: OnceLock<Translator> = OnceLock::new();
 
 /// Register the GUI's translator. First registration wins.
-pub fn set_translate_handler(handler: TranslateHandler) {
-    let _ = TRANSLATE_HANDLER.set(handler);
+pub fn set_translator(translator: Translator) {
+    let _ = TRANSLATOR.set(translator);
 }
 
 /// Whether the page may offer its translate buffer.
 pub(crate) fn can_translate() -> bool {
-    TRANSLATE_HANDLER.get().is_some()
+    TRANSLATOR.get().is_some()
 }
 
 /// Called by the GUI whenever it lays out the tab bar.
@@ -550,6 +556,13 @@ enum WebClientMsg {
         pane_id: usize,
         text: String,
     },
+    /// Take that English apart for its reader; `source` is what they wrote.
+    BreakDown {
+        id: u32,
+        pane_id: usize,
+        text: String,
+        source: String,
+    },
     /// Paste a text into this pane and press Enter, whichever pane the page
     /// shows by now. `Submitted` says whether it went in.
     Submit {
@@ -835,6 +848,14 @@ enum WebServerMsg<'a> {
         id: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
+    /// The answer to `BreakDown`, the same way.
+    BrokenDown {
+        id: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sentences: Option<&'a serde_json::Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<&'a str>,
     },
@@ -2576,6 +2597,22 @@ fn asks_for_password(pane: &dyn Pane) -> bool {
     }
 }
 
+fn translated(id: u32, made: &Result<String, String>) -> Option<String> {
+    encode(&WebServerMsg::Translated {
+        id,
+        text: made.as_deref().ok(),
+        error: made.as_ref().err().map(String::as_str),
+    })
+}
+
+fn broken_down(id: u32, made: &Result<serde_json::Value, String>) -> Option<String> {
+    encode(&WebServerMsg::BrokenDown {
+        id,
+        sentences: made.as_ref().ok(),
+        error: made.as_ref().err().map(String::as_str),
+    })
+}
+
 /// The pane a translate buffer is for, or why it cannot take the text.
 fn translate_target(pane_id: usize) -> Result<Arc<dyn Pane>, &'static str> {
     let pane = lookup_pane(pane_id).ok_or("The pane is gone")?;
@@ -2828,6 +2865,7 @@ fn handle_input(pane: &Arc<dyn Pane>, msg: WebClientMsg, view: &mut View) {
         | WebClientMsg::DownloadCancel { .. }
         | WebClientMsg::PathsExist { .. }
         | WebClientMsg::Translate { .. }
+        | WebClientMsg::BreakDown { .. }
         | WebClientMsg::Submit { .. } => Ok(()),
         WebClientMsg::Resize { cols, rows } => {
             let cols = cols.clamp(MIN_COLS, MAX_COLS);
@@ -2967,7 +3005,7 @@ pub(crate) async fn run_session(
     let (previews_ready, mut previews_done) = mpsc::channel::<(u32, Result<Vec<u8>, String>)>(4);
     let mut previewing: HashSet<u32> = HashSet::new();
     let (translation_ready, mut translations) =
-        mpsc::channel::<(u32, Result<String, String>)>(MAX_TRANSLATIONS);
+        mpsc::channel::<Option<String>>(MAX_TRANSLATIONS);
     let mut translating = 0usize;
     let mut next_render = tokio::time::Instant::now();
     let mut idle = tokio::time::interval(IDLE_REFRESH);
@@ -3070,29 +3108,43 @@ pub(crate) async fn run_session(
                     }
                     continue;
                 }
-                if let WebClientMsg::Translate { id, pane_id, text } = msg {
+                let question = match &msg {
+                    WebClientMsg::Translate { id, pane_id, text } => Some((*id, *pane_id, text.clone(), None)),
+                    WebClientMsg::BreakDown { id, pane_id, text, source } => Some((*id, *pane_id, text.clone(), Some(source.clone()))),
+                    _ => None,
+                };
+                if let Some((id, pane_id, text, source)) = question {
                     let refused = if translating >= MAX_TRANSLATIONS {
                         Some("Other translations are still running")
-                    } else if text.len() > MAX_INPUT_LEN {
+                    } else if text.len() + source.as_ref().map_or(0, String::len) > MAX_INPUT_LEN {
                         Some("Text is larger than 64 KB")
                     } else {
                         translate_target(pane_id).err()
                     };
-                    if let (None, Some(handler)) = (refused, TRANSLATE_HANDLER.get()) {
-                        let (handler, ready) = (handler.clone(), translation_ready.clone());
+                    let breaks_down = source.is_some();
+                    if let (None, Some(translator)) = (refused, TRANSLATOR.get()) {
+                        let ready = translation_ready.clone();
                         let spawned = std::thread::Builder::new()
                             .name("kaku-web-translate".to_string())
                             .spawn(move || {
-                                let made = handler(&text);
-                                let _ = ready.blocking_send((id, made));
+                                let answer = match source {
+                                    None => translated(id, &(translator.translate)(&text)),
+                                    Some(source) => broken_down(id, &(translator.break_down)(&text, &source)),
+                                };
+                                let _ = ready.blocking_send(answer);
                             });
                         if spawned.is_ok() {
                             translating += 1;
                             continue;
                         }
                     }
-                    let error = refused.unwrap_or("Translation is not available");
-                    let Some(json) = encode(&WebServerMsg::Translated { id, text: None, error: Some(error) }) else { continue };
+                    let error = refused.unwrap_or("Translation is not available").to_string();
+                    let answer = if breaks_down {
+                        broken_down(id, &Err(error))
+                    } else {
+                        translated(id, &Err(error))
+                    };
+                    let Some(json) = answer else { continue };
                     if outbox.send(json).await.is_err() {
                         break;
                     }
@@ -3312,13 +3364,9 @@ pub(crate) async fn run_session(
                 }
             }
             done = translations.recv() => {
-                let Some((id, made)) = done else { continue };
+                let Some(answer) = done else { continue };
                 translating = translating.saturating_sub(1);
-                let (text, error) = match &made {
-                    Ok(text) => (Some(text.as_str()), None),
-                    Err(error) => (None, Some(error.as_str())),
-                };
-                let Some(json) = encode(&WebServerMsg::Translated { id, text, error }) else { continue };
+                let Some(json) = answer else { continue };
                 if outbox.send(json).await.is_err() {
                     break;
                 }
@@ -4103,13 +4151,21 @@ mod tests {
             }
         ));
         assert_eq!(
-            encode(&WebServerMsg::Translated {
-                id: 4,
-                text: Some("Fix it."),
-                error: None
-            })
-            .unwrap(),
+            translated(4, &Ok("Fix it.".to_string())).unwrap(),
             r#"{"type":"translated","id":4,"text":"Fix it."}"#
+        );
+        let msg = serde_json::from_str::<WebClientMsg>(
+            r#"{"type":"break_down","id":6,"pane_id":2,"text":"Fix it.","source":"直して"}"#,
+        )
+        .unwrap();
+        assert!(matches!(msg, WebClientMsg::BreakDown { id: 6, pane_id: 2, .. }));
+        assert_eq!(
+            broken_down(6, &Ok(serde_json::json!([{ "kind": "命令文" }]))).unwrap(),
+            r#"{"type":"broken_down","id":6,"sentences":[{"kind":"命令文"}]}"#
+        );
+        assert_eq!(
+            broken_down(6, &Err("Timed out".to_string())).unwrap(),
+            r#"{"type":"broken_down","id":6,"error":"Timed out"}"#
         );
         assert_eq!(
             encode(&WebServerMsg::Submitted {

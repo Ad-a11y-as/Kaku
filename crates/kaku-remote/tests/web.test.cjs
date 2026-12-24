@@ -153,6 +153,10 @@ const source = p => p.locator('#translate [data-field="source"]');
 const english = p => p.locator('#translate [data-field="english"]');
 const status = p => p.locator('#translate .status');
 const ENGLISH = 'Find out why this test fails.';
+const BREAKDOWN = [{ kind: '祈使句', pattern: 'Find out why ...', chunks: [
+  { parts: [['Find out', true]], role: '谓语', meaning: '查明' },
+  { parts: [['why this test ', false], ['fails', true], ['.', false]], role: '宾语从句', meaning: '这个测试为什么失败' },
+] }];
 
 test('translate buffer sends only the confirmed English, to the pane it was opened for', async t => {
   const { p, errors } = await translatePage(t);
@@ -168,7 +172,6 @@ test('translate buffer sends only the confirmed English, to the pane it was open
   await reply(p, { type: 'translated', id: asked.id, text: ENGLISH });
   assert.equal(await english(p).inputValue(), ENGLISH);
   await p.keyboard.type(' Thanks');
-  await p.keyboard.press('Tab');
   assert.equal(await english(p).inputValue(), ENGLISH + ' Thanks');
   await p.keyboard.press('Enter');
   const sent = await lastSent(p, 'submit');
@@ -183,6 +186,50 @@ test('translate buffer sends only the confirmed English, to the pane it was open
   assert.deepEqual(await sentOf(p, 'text', 'key', 'paste'), [{ type: 'text', data: 'y' }]);
   await p.keyboard.press('Meta+e');
   assert.equal(await source(p).inputValue(), '');
+  assert.deepEqual(errors, []);
+});
+
+test('translate buffer breaks the English down only when asked to', async t => {
+  const { p, errors } = await translatePage(t);
+  const shown = p.locator('#translate .breakdown');
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.insertText('查一下测试为什么失败');
+  await p.keyboard.press('Tab');
+  await p.keyboard.press('Enter');
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, text: ENGLISH });
+  assert.equal((await sentOf(p, 'break_down')).length, 0);
+  await p.keyboard.press('Tab');
+  const asked = await lastSent(p, 'break_down');
+  assert.deepEqual({ ...asked, id: 0 }, { type: 'break_down', id: 0, pane_id: 1, text: ENGLISH, source: '查一下测试为什么失败' });
+  assert.equal(await status(p).innerText(), 'Breaking down…');
+  await reply(p, { type: 'broken_down', id: asked.id + 7, sentences: BREAKDOWN });
+  assert.equal(await shown.isVisible(), false);
+  await reply(p, { type: 'broken_down', id: asked.id, sentences: BREAKDOWN });
+  assert.deepEqual(await shown.locator('.chunks b').allInnerTexts(), ['Find out', 'fails']);
+  assert.match(await shown.innerText(), /祈使句\s*Find out why \.\.\.[^]*宾语从句\s*这个测试为什么失败/);
+  assert.equal(await status(p).isVisible(), false);
+  // Hiding and showing it asks nothing new.
+  await p.keyboard.press('Tab');
+  assert.equal(await shown.isVisible(), false);
+  await p.keyboard.press('Tab');
+  assert.equal(await shown.isVisible(), true);
+  assert.equal((await sentOf(p, 'break_down')).length, 1);
+  // Editing the English drops it, and a second Tab cancels a request.
+  await p.keyboard.type('!');
+  assert.equal(await shown.isVisible(), false);
+  await p.keyboard.press('Tab');
+  await p.keyboard.press('Tab');
+  const cancelled = await lastSent(p, 'break_down');
+  assert.equal(cancelled.text, ENGLISH + '!');
+  await reply(p, { type: 'broken_down', id: cancelled.id, sentences: BREAKDOWN });
+  assert.equal(await shown.isVisible(), false);
+  // A failure, or one still running, does not hold up sending.
+  await p.keyboard.press('Tab');
+  await reply(p, { type: 'broken_down', id: (await lastSent(p, 'break_down')).id, error: 'Timed out' });
+  assert.equal(await status(p).innerText(), 'Timed out');
+  await p.keyboard.press('Tab');
+  await p.keyboard.press('Enter');
+  assert.equal((await lastSent(p, 'submit')).text, ENGLISH + '!');
   assert.deepEqual(errors, []);
 });
 
@@ -287,6 +334,11 @@ test('translate buffer works by touch and stays inside a phone screen', async t 
   const keys = await p.locator('#keys').boundingBox();
   assert.ok(box.x >= 0 && box.x + box.width <= 375 && box.y >= 0 && box.y + box.height <= keys.y, JSON.stringify({ box, keys }));
   assert.equal(await english(p).inputValue(), ENGLISH);
+  await button('Break down').tap();
+  await reply(p, { type: 'broken_down', id: (await lastSent(p, 'break_down')).id, sentences: BREAKDOWN });
+  const parts = await p.locator('#translate .breakdown').boundingBox();
+  const grown = await p.locator('#translate .box').boundingBox();
+  assert.ok(grown.y >= 0 && parts.x + parts.width <= grown.x + grown.width, JSON.stringify({ parts, grown }));
   if (process.env.KAKU_TRANSLATE_SHOTS) await p.screenshot({ path: process.env.KAKU_TRANSLATE_SHOTS + '/phone.png' });
   await button(/^Send↩/).tap();
   assert.equal((await lastSent(p, 'submit')).text, ENGLISH);

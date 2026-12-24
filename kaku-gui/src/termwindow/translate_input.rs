@@ -1,6 +1,7 @@
 //! Translate Input: a buffer at the bottom of a pane. Text written in any
 //! language is translated to English, shown for review, and only then pasted
-//! into the program and submitted.
+//! into the program and submitted. Tab on the English asks for a breakdown of
+//! its sentences; nothing requests one by itself.
 //!
 //! Cmd+E opens it and turns it on for that pane. While it is on and an agent
 //! CLI is in the foreground, starting an input method composition opens it
@@ -10,7 +11,7 @@
 use crate::termwindow::box_model::*;
 use crate::termwindow::modal::Modal;
 use crate::termwindow::{TermWindow, TermWindowNotif};
-use crate::translate_input::{self, Language, MAX_SOURCE_CHARS};
+use crate::translate_input::{self, Chunk, Language, Sentence, MAX_SOURCE_CHARS};
 use crate::utilsprites::RenderMetrics;
 use anyhow::Context;
 use config::keyassignment::{ClipboardPasteSource, KeyAssignment};
@@ -23,7 +24,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use termwiz::cell::grapheme_column_width;
+use termwiz::cell::{grapheme_column_width, unicode_column_width};
 use wezterm_dynamic::Value;
 use wezterm_term::color::SrgbaTuple;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
@@ -38,6 +39,8 @@ pub const EVENT_NAME: &str = "kaku-translate-input";
 const TAG_COLS: usize = 4;
 /// Rows one text field may take before it scrolls around the cursor.
 const MAX_FIELD_ROWS: usize = 6;
+/// Cells between two chunks of a breakdown.
+const CHUNK_GAP: usize = 2;
 /// Enter follows the paste as its own event, late enough that a program
 /// reading both at once does not take it for part of the pasted text.
 const SUBMIT_DELAY: Duration = Duration::from_millis(60);
@@ -213,10 +216,31 @@ enum Phase {
     Review,
 }
 
+/// The breakdown of the English on screen. Changing the English drops it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Breakdown {
+    None,
+    Loading {
+        request: u64,
+    },
+    Ready {
+        sentences: Vec<Sentence>,
+        shown: bool,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     None,
-    Translate { request: u64, source: String },
+    Translate {
+        request: u64,
+        source: String,
+    },
+    BreakDown {
+        request: u64,
+        english: String,
+        source: String,
+    },
     Send(String),
     Close,
 }
@@ -226,6 +250,9 @@ struct State {
     source: Editor,
     english: Editor,
     phase: Phase,
+    breakdown: Breakdown,
+    /// First breakdown row shown when they do not all fit.
+    scroll: usize,
     /// Why the last request or send did not go through.
     status: Option<String>,
 }
@@ -236,6 +263,8 @@ impl State {
             source: Editor::new(draft),
             english: Editor::default(),
             phase: Phase::Compose,
+            breakdown: Breakdown::None,
+            scroll: 0,
             status: None,
         }
     }
@@ -254,9 +283,10 @@ impl State {
         }
     }
 
-    /// Editing the source while a request runs makes its answer stale.
-    fn source_changed(&mut self) {
+    /// Editing a text makes an answer about it stale.
+    fn text_changed(&mut self) {
         self.status = None;
+        self.breakdown = Breakdown::None;
         if matches!(self.phase, Phase::Translating { .. }) {
             self.phase = Phase::Compose;
         }
@@ -265,7 +295,7 @@ impl State {
     fn insert(&mut self, text: &str) {
         self.editor_mut()
             .insert(&translate_input::strip_controls(text));
-        self.source_changed();
+        self.text_changed();
     }
 
     fn submit(&mut self) -> Action {
@@ -311,6 +341,7 @@ impl State {
             Ok(english) => {
                 self.english = Editor::new(english);
                 self.phase = Phase::Review;
+                self.breakdown = Breakdown::None;
             }
             Err(message) => {
                 self.phase = Phase::Compose;
@@ -319,15 +350,76 @@ impl State {
         }
     }
 
+    /// Tab on the English: ask for its breakdown, or hide and show the one
+    /// already here.
+    fn toggle_breakdown(&mut self) -> Action {
+        if self.phase != Phase::Review {
+            return Action::None;
+        }
+        self.scroll = 0;
+        self.status = None;
+        match &mut self.breakdown {
+            Breakdown::Ready { shown, .. } => *shown = !*shown,
+            Breakdown::Loading { .. } => self.breakdown = Breakdown::None,
+            Breakdown::None => {
+                let english = translate_input::sanitize(&self.english.text);
+                if english.is_empty() {
+                    return Action::None;
+                }
+                let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+                self.breakdown = Breakdown::Loading { request };
+                return Action::BreakDown {
+                    request,
+                    english,
+                    source: self.source.text.clone(),
+                };
+            }
+        }
+        Action::None
+    }
+
+    fn finish_breakdown(&mut self, request: u64, result: Result<Vec<Sentence>, String>) {
+        if self.breakdown != (Breakdown::Loading { request }) {
+            return;
+        }
+        match result {
+            Ok(sentences) => {
+                self.breakdown = Breakdown::Ready {
+                    sentences,
+                    shown: true,
+                }
+            }
+            Err(message) => {
+                self.breakdown = Breakdown::None;
+                self.status = Some(message);
+            }
+        }
+    }
+
+    fn shown_breakdown(&self) -> &[Sentence] {
+        match &self.breakdown {
+            Breakdown::Ready {
+                sentences,
+                shown: true,
+            } if self.phase == Phase::Review => sentences,
+            _ => &[],
+        }
+    }
+
     fn key(&mut self, key: KeyCode, mods: KeyModifiers) -> Action {
         match (key, mods) {
             (KeyCode::Enter, KeyModifiers::NONE) => return self.submit(),
             (KeyCode::Enter, KeyModifiers::ALT) => return Self::send(&self.source),
             (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::SUPER) => self.insert("\n"),
+            (KeyCode::Tab, KeyModifiers::NONE) => return self.toggle_breakdown(),
+            (KeyCode::PageUp, KeyModifiers::NONE) => self.scroll = self.scroll.saturating_sub(4),
+            // Drawing clamps it to the last row that has something below.
+            (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll += 4,
             (KeyCode::Escape, KeyModifiers::NONE) => {
                 if self.phase == Phase::Compose {
                     return Action::Close;
                 }
+                self.breakdown = Breakdown::None;
                 self.phase = Phase::Compose;
             }
             // An empty buffer has nothing to delete, so Backspace leaves it.
@@ -338,7 +430,7 @@ impl State {
             }
             _ => {
                 if self.editor_mut().key(key, mods) == Some(true) {
-                    self.source_changed();
+                    self.text_changed();
                 }
             }
         }
@@ -351,7 +443,18 @@ impl State {
                 "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc close"
             }
             Phase::Translating { .. } => "Translating…   Esc cancel",
-            Phase::Review => "Enter send   Opt+Enter send original   Esc edit source",
+            Phase::Review => match self.breakdown {
+                Breakdown::None => {
+                    "Enter send   Tab break down   Opt+Enter send original   Esc edit source"
+                }
+                Breakdown::Loading { .. } => "Breaking down…   Enter send   Tab cancel",
+                Breakdown::Ready { shown: true, .. } => {
+                    "Enter send   Tab hide breakdown   Opt+Enter send original   Esc edit source"
+                }
+                Breakdown::Ready { shown: false, .. } => {
+                    "Enter send   Tab show breakdown   Opt+Enter send original   Esc edit source"
+                }
+            },
         }
     }
 }
@@ -392,6 +495,36 @@ fn wrap(text: &str, cols: usize) -> Vec<(usize, usize)> {
         start += chars.len() + 1;
     }
     rows
+}
+
+/// Cells a chunk's column takes: its words, or the role or meaning if longer.
+fn chunk_width(chunk: &Chunk) -> usize {
+    let words = chunk.parts.iter().map(|(text, _)| cells(text)).sum();
+    cells(&chunk.role).max(cells(&chunk.meaning)).max(words)
+}
+
+fn cells(text: &str) -> usize {
+    unicode_column_width(text, None)
+}
+
+/// Groups columns of these widths into lines of at most `cols` cells. A
+/// column wider than that gets a line of its own.
+fn column_lines(widths: &[usize], cols: usize) -> Vec<std::ops::Range<usize>> {
+    let mut lines = vec![];
+    let mut start = 0;
+    let mut used = 0;
+    for (idx, width) in widths.iter().enumerate() {
+        if idx > start && used + width > cols {
+            lines.push(start..idx);
+            start = idx;
+            used = 0;
+        }
+        used += width + CHUNK_GAP;
+    }
+    if start < widths.len() {
+        lines.push(start..widths.len());
+    }
+    lines
 }
 
 /// The row a cursor is drawn on. At a soft wrap that is the start of the
@@ -453,6 +586,7 @@ struct Colors {
     text: LinearRgba,
     muted: LinearRgba,
     accent: LinearRgba,
+    role: LinearRgba,
     background: LinearRgba,
     border: LinearRgba,
 }
@@ -478,9 +612,20 @@ impl TranslateInput {
         match action {
             Action::None => {}
             Action::Close => term_window.cancel_modal(),
-            Action::Translate { request, source } => {
-                self.request(request, source, term_window);
-            }
+            Action::Translate { request, source } => self.run(
+                term_window,
+                move || translate_input::translate(&source),
+                move |state, result| state.finish(request, result),
+            ),
+            Action::BreakDown {
+                request,
+                english,
+                source,
+            } => self.run(
+                term_window,
+                move || translate_input::break_down(&english, &source),
+                move |state, result| state.finish_breakdown(request, result),
+            ),
             Action::Send(text) => {
                 if let Err(err) = self.send(&text, term_window) {
                     log::error!("translate input: {err:#}");
@@ -490,16 +635,22 @@ impl TranslateInput {
         }
     }
 
-    fn request(&self, request: u64, source: String, term_window: &TermWindow) {
+    /// Runs `work` on a worker thread and hands its result to the buffer.
+    fn run<T: Send + Sync + 'static>(
+        &self,
+        term_window: &TermWindow,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut State, T) + Send + Sync + 'static,
+    ) {
         let Some(window) = term_window.window.clone() else {
             return;
         };
         let pane_id = self.pane_id;
         crate::thread_util::spawn_with_pool(move || {
-            let result = translate_input::translate(&source);
+            let result = work();
             window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                 Self::with_open(term_window, pane_id, |input| {
-                    input.state.borrow_mut().finish(request, result)
+                    done(&mut input.state.borrow_mut(), result)
                 });
             })));
         });
@@ -614,6 +765,7 @@ impl TranslateInput {
             text: blend(palette.foreground, palette.background, 0.0),
             muted: blend(palette.foreground, palette.background, 0.3),
             accent: blend(palette.colors.0[3], palette.foreground, 0.2),
+            role: blend(palette.colors.0[5], palette.foreground, 0.2),
             background: blend(palette.background, palette.foreground, 0.07),
             border: blend(palette.background, palette.foreground, 0.3),
         };
@@ -637,7 +789,7 @@ impl TranslateInput {
             DeadKeyStatus::None => String::new(),
         };
 
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         let reviewing = matches!(state.phase, Phase::Review { .. });
         let mut rows: Vec<Element> = vec![];
         let mut caret_at = None;
@@ -722,6 +874,51 @@ impl TranslateInput {
             }
         }
 
+        let breakdown = Self::breakdown_rows(
+            &font,
+            &colors,
+            state.shown_breakdown(),
+            text_cols,
+            cell_width,
+        );
+        if !breakdown.is_empty() {
+            let used = rows.len()
+                + state
+                    .status
+                    .iter()
+                    .map(|status| wrap(status, text_cols).len())
+                    .sum::<usize>()
+                + wrap(state.hints(), text_cols).len();
+            // An underlined verb makes its row one pixel taller.
+            let height = bottom - top - 2.0 * pad_y - 2.0;
+            let fits = ((height / (cell_height + 1.0)) as usize)
+                .saturating_sub(used)
+                .max(1);
+            let total = breakdown.len();
+            if total <= fits {
+                state.scroll = 0;
+                rows.extend(breakdown);
+            } else {
+                // One row says there is more.
+                let count = fits.saturating_sub(1).max(1);
+                state.scroll = state.scroll.min(total - count);
+                rows.extend(breakdown.into_iter().skip(state.scroll).take(count));
+                rows.push(Self::row(
+                    &font,
+                    vec![Self::text(
+                        &font,
+                        format!(
+                            "{:TAG_COLS$}{}-{} of {total}   PgUp/PgDn scroll",
+                            "",
+                            state.scroll + 1,
+                            state.scroll + count
+                        ),
+                        colors.muted,
+                    )],
+                ));
+            }
+        }
+
         let mut line = |text: &str, color: LinearRgba| {
             for (start, end) in wrap(text, text_cols) {
                 rows.push(Self::row(
@@ -800,6 +997,98 @@ impl TranslateInput {
         Ok(vec![computed])
     }
 
+    /// Each sentence as its pattern, then its chunks side by side with their
+    /// role and meaning under them.
+    fn breakdown_rows(
+        font: &Rc<wezterm_font::LoadedFont>,
+        colors: &Colors,
+        sentences: &[Sentence],
+        cols: usize,
+        cell_width: f32,
+    ) -> Vec<Element> {
+        let indent = || Self::text(font, " ".repeat(TAG_COLS), colors.muted);
+        let mut rows = vec![];
+        for sentence in sentences {
+            rows.push(Self::row(font, vec![indent()]));
+            let heading = [
+                (&sentence.kind, colors.accent),
+                (&sentence.pattern, colors.text),
+            ];
+            if cells(&sentence.kind) + CHUNK_GAP + cells(&sentence.pattern) <= cols {
+                let mut kids = vec![indent()];
+                for (text, color) in heading {
+                    if !text.is_empty() {
+                        kids.push(Self::text(font, text, color));
+                        kids.push(Self::text(font, " ".repeat(CHUNK_GAP), color));
+                    }
+                }
+                rows.push(Self::row(font, kids));
+            } else {
+                for (text, color) in heading {
+                    for (start, end) in wrap(text, cols) {
+                        let text = Self::text(font, slice(text, start, end), color);
+                        rows.push(Self::row(font, vec![indent(), text]));
+                    }
+                }
+            }
+            let widths: Vec<usize> = sentence.chunks.iter().map(chunk_width).collect();
+            for line in column_lines(&widths, cols) {
+                // One chunk wider than the box: wrap it instead of clipping.
+                if widths[line.start] > cols {
+                    let chunk = &sentence.chunks[line.start];
+                    for (text, color) in [
+                        (
+                            chunk.parts.iter().map(|(text, _)| text.as_str()).collect(),
+                            colors.text,
+                        ),
+                        (chunk.role.clone(), colors.role),
+                        (chunk.meaning.clone(), colors.muted),
+                    ] {
+                        for (start, end) in wrap(&text, cols) {
+                            let text = Self::text(font, slice(&text, start, end), color);
+                            rows.push(Self::row(font, vec![indent(), text]));
+                        }
+                    }
+                    continue;
+                }
+                let columns = |cell: &dyn Fn(&Chunk) -> Vec<Element>| {
+                    let mut kids = vec![indent()];
+                    for idx in line.clone() {
+                        let width = (widths[idx] + CHUNK_GAP) as f32 * cell_width;
+                        kids.push(
+                            Element::new(
+                                font,
+                                ElementContent::Children(cell(&sentence.chunks[idx])),
+                            )
+                            .min_width(Some(Dimension::Pixels(width))),
+                        );
+                    }
+                    Self::row(font, kids)
+                };
+                rows.push(columns(&|chunk| {
+                    chunk
+                        .parts
+                        .iter()
+                        .map(|(text, verb)| {
+                            if *verb {
+                                Self::underlined(font, text, colors.accent)
+                            } else {
+                                Self::text(font, text, colors.text)
+                            }
+                        })
+                        .collect()
+                }));
+                rows.push(columns(&|chunk| {
+                    vec![Self::text(font, &chunk.role, colors.role)]
+                }));
+                rows.push(columns(&|chunk| {
+                    vec![Self::text(font, &chunk.meaning, colors.muted)]
+                }));
+            }
+        }
+        rows
+    }
+
     fn child(element: &ComputedElement, idx: usize) -> Option<&ComputedElement> {
         match &element.content {
             ComputedElementContent::Children(kids) => kids.get(idx),
@@ -817,6 +1106,21 @@ impl TranslateInput {
             bg: InheritableColor::Inherited,
             text: color.into(),
         })
+    }
+
+    /// Makes its row one pixel taller: a line drawn inside the row's height
+    /// would be covered by the background of the next one.
+    fn underlined(font: &Rc<wezterm_font::LoadedFont>, text: &str, color: LinearRgba) -> Element {
+        Self::text(font, text, color)
+            .colors(ElementColors {
+                border: BorderColor::new(color),
+                bg: InheritableColor::Inherited,
+                text: color.into(),
+            })
+            .border(BoxDimension {
+                bottom: Dimension::Pixels(1.0),
+                ..BoxDimension::default()
+            })
     }
 
     fn row(font: &Rc<wezterm_font::LoadedFont>, kids: Vec<Element>) -> Element {
@@ -1041,6 +1345,26 @@ mod tests {
         }
     }
 
+    fn sentence() -> Sentence {
+        Sentence {
+            kind: "祈使句".to_string(),
+            pattern: "Fix ...".to_string(),
+            chunks: vec![],
+        }
+    }
+
+    fn break_down(state: &mut State, expected: &str) -> u64 {
+        match state.key(KeyCode::Tab, NONE) {
+            Action::BreakDown {
+                request, english, ..
+            } => {
+                assert_eq!(english, expected);
+                request
+            }
+            other => panic!("expected a breakdown request, got {:?}", other),
+        }
+    }
+
     fn translate(state: &mut State) -> u64 {
         match state.key(KeyCode::Enter, NONE) {
             Action::Translate { request, .. } => request,
@@ -1091,13 +1415,73 @@ mod tests {
     }
 
     #[test]
-    fn tab_neither_edits_nor_sends() {
+    fn only_tab_asks_for_a_breakdown_and_then_toggles_it() {
+        let mut state = State::new("直して".to_string());
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        let request = translate(&mut state);
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        state.finish(request, Ok("Fix it".to_string()));
+        assert_eq!(state.breakdown, Breakdown::None);
+
+        let first = break_down(&mut state, "Fix it");
+        // A second Tab cancels, and its late answer changes nothing.
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        state.finish_breakdown(first, Ok(vec![sentence()]));
+        assert!(state.shown_breakdown().is_empty());
+
+        let second = break_down(&mut state, "Fix it");
+        state.finish_breakdown(second, Ok(vec![sentence()]));
+        assert_eq!(state.shown_breakdown().len(), 1);
+        // Hiding and showing it again needs no new request.
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        assert!(state.shown_breakdown().is_empty());
+        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
+        assert_eq!(state.shown_breakdown().len(), 1);
+
+        type_text(&mut state, "!");
+        assert!(state.shown_breakdown().is_empty());
+        let third = break_down(&mut state, "Fix it!");
+        // A failure leaves the English ready to send.
+        state.finish_breakdown(third, Err("Timed out".to_string()));
+        assert_eq!(state.status.as_deref(), Some("Timed out"));
+        assert_eq!(
+            state.key(KeyCode::Enter, NONE),
+            Action::Send("Fix it!".to_string())
+        );
+    }
+
+    #[test]
+    fn a_running_breakdown_does_not_hold_up_sending() {
         let mut state = State::new("直して".to_string());
         let request = translate(&mut state);
         state.finish(request, Ok("Fix it".to_string()));
-        assert_eq!(state.key(KeyCode::Tab, NONE), Action::None);
-        assert_eq!(state.english.text, "Fix it");
-        assert_eq!(state.phase, Phase::Review);
+        break_down(&mut state, "Fix it");
+        assert_eq!(
+            state.key(KeyCode::Enter, NONE),
+            Action::Send("Fix it".to_string())
+        );
+        state.key(KeyCode::Escape, NONE);
+        assert_eq!(state.breakdown, Breakdown::None);
+    }
+
+    #[test]
+    fn breakdown_columns_fill_a_line_before_the_next() {
+        assert_eq!(column_lines(&[5, 5, 5, 5], 19), [0..3, 3..4]);
+        assert_eq!(column_lines(&[5, 5, 5], 18), [0..2, 2..3]);
+        assert_eq!(column_lines(&[30, 5], 18), [0..1, 1..2]);
+        assert!(column_lines(&[], 18).is_empty());
+
+        let chunk = |parts: &[(&str, bool)], role: &str, meaning: &str| Chunk {
+            parts: parts
+                .iter()
+                .map(|(t, verb)| (t.to_string(), *verb))
+                .collect(),
+            role: role.to_string(),
+            meaning: meaning.to_string(),
+        };
+        let words = [("to ", false), ("support", true), (" zones,", false)];
+        assert_eq!(chunk_width(&chunk(&words, "目的状语", "以支持时区")), 17);
+        assert_eq!(chunk_width(&chunk(&[("it", false)], "宾语从句", "它")), 8);
     }
 
     #[test]
