@@ -246,12 +246,15 @@
   #translate { position: relative; flex: none; height: 0; z-index: 4; display: none; }
   #translate.show { display: block; }
   body.tabs-bottom #translate { order: 1; }
-  #translate .box { position: absolute; left: 8px; right: 8px; bottom: 8px; box-sizing: border-box; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; max-height: min(60vh, 420px); overflow-y: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--pop-bg); color: var(--fg); font: 14px/1.5 var(--mono); box-shadow: 0 6px 24px rgba(0,0,0,0.25); }
+  #translate .box { position: absolute; left: 8px; right: 8px; bottom: 8px; box-sizing: border-box; display: flex; flex-direction: column; max-height: min(60vh, 420px); padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--pop-bg); color: var(--fg); font: 14px/1.5 var(--mono); box-shadow: 0 6px 24px rgba(0,0,0,0.25); }
+  /* Long text scrolls here; the status and the buttons under it stay put. */
+  #translate .text { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  #translate .foot { flex: none; padding: 4px 0 0 calc(2ch + 12px); }
   #translate .tag { color: var(--muted); }
   #translate textarea { display: block; width: 100%; box-sizing: border-box; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; outline: none; resize: none; background: transparent; color: inherit; font: inherit; caret-color: var(--dot, #daae76); }
   #translate textarea::placeholder { color: var(--muted); opacity: 0.7; }
   #translate textarea[readonly] { color: var(--muted); }
-  #translate .breakdown, #translate .status, #translate .actions { grid-column: 2; min-width: 0; }
+  #translate .breakdown { grid-column: 2; min-width: 0; }
   #translate .breakdown > div { margin: 6px 0 10px; }
   #translate .pattern, #translate .chunks > span { overflow-wrap: anywhere; }
   #translate .pattern b { margin-right: 2ch; }
@@ -321,13 +324,14 @@
   <div id="find"><input type="text" placeholder="Find" spellcheck="false" autocomplete="off"><span class="count"></span><button type="button" data-dir="older" title="Previous (Enter)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5 5 3.5l3 3"/></svg></button><button type="button" data-dir="newer" title="Next (Shift+Enter)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5 5 6.5l3-3"/></svg></button><button type="button" data-dir="close" title="Close (Esc)"><svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 2.5l5 5M7.5 2.5l-5 5"/></svg></button></div>
   <div id="toast"></div>
 </div>
-<div id="translate" role="group" aria-label="Translate input"><div class="box">
+<div id="translate" role="group" aria-label="Translate input"><div class="box"><div class="text">
   <span class="tag" data-tag="source"></span><textarea data-field="source" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Text to translate" placeholder="Write in any language"></textarea>
   <span class="tag" data-tag="english" hidden>EN</span><textarea data-field="english" rows="1" spellcheck="false" autocomplete="off" aria-label="English to send" hidden></textarea>
   <div class="breakdown" hidden></div>
+</div><div class="foot">
   <div class="status" role="status" hidden></div>
   <div class="actions"></div>
-</div></div>
+</div></div></div>
 <div id="menu" role="menu"></div>
 <div id="help" role="dialog" aria-modal="true"><div class="card"><div class="title">Shortcuts</div><dl></dl></div></div>
 <div id="keys"></div>
@@ -3415,9 +3419,27 @@
   const takesTranslation = (data) => canTranslate && paneId !== null && translateArmed.has(paneId) &&
     !typedLines.get(paneId)?.command && !data.startsWith("/") &&
     !!currentAgent() && /\p{L}/u.test(data.replace(/[\u0000-\u036f]/g, ""));
+  const textEl = translatePart(".text");
   const fitField = (field) => {
+    // Measuring collapses the field, which would scroll the text back up.
+    const top = textEl.scrollTop;
     field.style.height = "auto";
     field.style.height = field.scrollHeight + "px";
+    textEl.scrollTop = top;
+  };
+  const showTop = (el) => { textEl.scrollTop += el.getBoundingClientRect().top - textEl.getBoundingClientRect().top; };
+  // The browser scrolls to the caret before the field has grown for a new
+  // last line, so typing at the end would leave that line out of sight.
+  const showTyped = (field) => {
+    if (field.selectionEnd !== field.value.length) return;
+    const below = field.getBoundingClientRect().bottom - textEl.getBoundingClientRect().bottom;
+    if (below > 0) textEl.scrollTop += below;
+  };
+  // Under the English it explains, unless that leaves little of it.
+  const showBreakdown = () => {
+    const el = translatePart(".breakdown");
+    if (el.hidden) return;
+    showTop(el.getBoundingClientRect().top - englishEl.getBoundingClientRect().top <= textEl.clientHeight / 2 ? englishEl : el);
   };
   const translateAction = (label, key, run, options = {}) => ({ label, key, run, ...options });
   const translateActions = () => {
@@ -3435,12 +3457,12 @@
     ];
     if (isPlainCommand(sourceEl.value.trim())) return [
       translateAction("Send as typed", "↩", startTranslate, { main: true }),
-      translateAction("Close", "Esc", () => closeTranslate(true)),
+      translateAction("Discard", "Esc", discardTranslate),
     ];
     return [
       translateAction("Translate", "↩", startTranslate, { main: true }),
       original,
-      translateAction("Close", "Esc", () => closeTranslate(true)),
+      translateAction("Discard", "Esc", discardTranslate),
     ];
   };
   const renderTranslate = (status = "") => {
@@ -3506,7 +3528,7 @@
   };
   const toggleBreakdown = () => {
     if (translatePhase !== "review") return;
-    if (Array.isArray(breakdown)) { breakdownShown = !breakdownShown; renderTranslate(); return; }
+    if (Array.isArray(breakdown)) { breakdownShown = !breakdownShown; renderTranslate(); if (breakdownShown) showBreakdown(); else showTop(englishEl); return; }
     if (breakdown === "loading") { dropBreakdown(); renderTranslate(); return; }
     const text = englishEl.value.trim();
     if (!text) return;
@@ -3528,6 +3550,7 @@
     dropBreakdown();
     if (msg.sentences?.length) breakdown = msg.sentences;
     renderTranslate(breakdown ? "" : msg.error || "The model returned no usable breakdown");
+    showBreakdown();
   };
   translateField = () => translatePane === null ? null : englishEl.hidden ? sourceEl : englishEl;
   const setPhase = (phase, status = "") => {
@@ -3550,6 +3573,7 @@
       if (translateKey) translateKey.setAttribute("aria-pressed", "true");
       setPhase("compose");
       sourceEl.setSelectionRange(sourceEl.value.length, sourceEl.value.length);
+      showTyped(sourceEl);
     }
     const field = translateField();
     field.focus();
@@ -3558,7 +3582,7 @@
       field.dispatchEvent(new Event("input"));
     }
   };
-  // The draft stays with its pane until it is sent.
+  // The draft stays with its pane until it is sent or discarded.
   closeTranslate = (focus = false) => {
     if (translatePane === null) return;
     clearTimeout(translateTimer);
@@ -3574,6 +3598,8 @@
     if (translateKey) translateKey.setAttribute("aria-pressed", "false");
     if (focus) refocus();
   };
+  // Esc leaves for good. Other ways out, such as switching tabs, keep the draft.
+  const discardTranslate = () => { sourceEl.value = ""; closeTranslate(true); };
   toggleTranslate = () => {
     if (!canTranslate || paneId === null) return;
     if (translatePane === null) { openTranslate(); return; }
@@ -3604,6 +3630,7 @@
     englishEl.value = msg.text;
     setPhase("review");
     englishEl.setSelectionRange(englishEl.value.length, englishEl.value.length);
+    showTop(englishEl);
   };
   // The text stays here until Kaku says it is in the pane, so a dropped link
   // loses nothing.
@@ -3645,8 +3672,9 @@
     // Editing the text makes an answer on its way stale.
     if (translatePhase === "translating") { translateRequest++; setPhase("compose"); }
     else renderTranslate();
+    showTyped(sourceEl);
   });
-  englishEl.addEventListener("input", () => { dropBreakdown(); renderTranslate(); });
+  englishEl.addEventListener("input", () => { dropBreakdown(); renderTranslate(); showTyped(englishEl); });
   window.addEventListener("resize", () => { if (translatePane !== null) { fitField(sourceEl); fitField(englishEl); } });
   translateEl.addEventListener("keydown", (ev) => {
     // Enter and Esc belong to the input method while it composes.
@@ -3659,7 +3687,7 @@
     else if (ev.key === "Enter" && plain) run = () => (translatePhase === "review" ? submitTranslated(englishEl.value) : startTranslate());
     else if (ev.key === "Tab" && plain) run = toggleBreakdown;
     else if (ev.key === "Escape" && plain) run = () => {
-      if (translatePhase === "compose") closeTranslate(true);
+      if (translatePhase === "compose") discardTranslate();
       else if (translatePhase !== "sending") { translateRequest++; backToSource(); }
     };
     // An empty buffer has nothing to delete, so Backspace leaves it.

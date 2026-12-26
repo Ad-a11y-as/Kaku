@@ -150,6 +150,7 @@ async function translatePage(t, options = {}, agent = { program: 'claude', topic
   return opened;
 }
 const source = p => p.locator('#translate [data-field="source"]');
+const box = p => p.locator('#translate .box');
 const english = p => p.locator('#translate [data-field="english"]');
 const status = p => p.locator('#translate .status');
 const ENGLISH = 'Find out why this test fails.';
@@ -251,6 +252,7 @@ test('translate buffer takes input method text for an agent once it was opened t
   await commit('直');
   assert.equal((await sentOf(p, 'text')).length, 4);
   await p.evaluate(() => probe.attach({ tab_id: 1, pane_id: 1 }, true));
+  assert.equal(await box(p).isVisible(), false);
   await p.keyboard.press('Meta+e');
   assert.equal(await source(p).inputValue(), '修复');
   // Cmd+E with the buffer open turns it off for the pane.
@@ -262,14 +264,14 @@ test('translate buffer takes input method text for an agent once it was opened t
 
 test('translate buffer stays out of slash commands', async t => {
   const { p, errors } = await translatePage(t);
-  const box = p.locator('#translate .box');
+  const opened = p.locator('#translate .box');
   const commit = async text => { await p.evaluate(text => probe.term.input(text), text); };
   await p.keyboard.press('Meta+e');
   await p.keyboard.type('/');
-  assert.equal(await box.isVisible(), false);
+  assert.equal(await opened.isVisible(), false);
   await p.keyboard.type('rev ');
   await commit('看下');
-  assert.equal(await box.isVisible(), false);
+  assert.equal(await opened.isVisible(), false);
   assert.equal((await sentOf(p, 'text')).map(m => m.data).join(''), '/rev 看下');
   // Once the command is sent or deleted, input method text opens it again.
   await p.keyboard.press('Enter');
@@ -277,7 +279,7 @@ test('translate buffer stays out of slash commands', async t => {
   assert.equal(await source(p).inputValue(), '修');
   await p.keyboard.press('Backspace');
   await p.keyboard.press('Backspace');
-  assert.equal(await box.isVisible(), false);
+  assert.equal(await opened.isVisible(), false);
   await p.keyboard.type('/');
   await p.keyboard.press('Backspace');
   await commit('好');
@@ -354,6 +356,48 @@ test('translate buffer sends commands and originals untranslated, and keeps comp
   assert.equal((await lastSent(p, 'submit')).text, 'a\nb\nc');
   assert.equal((await sentOf(p, 'translate')).length, 0);
   assert.deepEqual(await sentOf(p, 'text', 'key', 'paste'), []);
+});
+
+test('translate buffer scrolls long text and Esc discards it', async t => {
+  const { p, errors } = await translatePage(t);
+  const lines = (word, n) => Array.from({ length: n }, (_, i) => word + i).join('\n');
+  const view = () => p.evaluate(() => {
+    const rect = s => document.querySelector(s).getBoundingClientRect();
+    const el = document.querySelector('#translate .text'), text = rect('#translate .text');
+    return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight, english: rect('[data-field="english"]').top - text.top,
+      breakdown: rect('#translate .breakdown').top - text.top, box: rect('#translate .box').bottom, actions: rect('#translate .actions').bottom };
+  });
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.insertText(lines('行', 60));
+  await p.keyboard.press('Shift+Enter');
+  await p.keyboard.type('end');
+  let v = await view();
+  assert.ok(v.max > 300 && v.max - v.top < 2, JSON.stringify(v));
+  // The wheel reaches the first line; the buttons stay where they are.
+  await source(p).hover();
+  await p.mouse.wheel(0, -5000);
+  await p.waitForFunction(() => document.querySelector('#translate .text').scrollTop === 0);
+  v = await view();
+  assert.ok(v.actions <= v.box, JSON.stringify(v));
+  // Typing goes back to the caret.
+  await p.keyboard.type('!');
+  v = await view();
+  assert.ok(v.max - v.top < 2, JSON.stringify(v));
+  // Long English is read from its start, and so is its breakdown.
+  await p.keyboard.press('Enter');
+  await reply(p, { type: 'translated', id: (await lastSent(p, 'translate')).id, text: lines('Line ', 60) });
+  assert.ok(Math.abs((await view()).english) < 2, JSON.stringify(await view()));
+  await p.keyboard.press('Tab');
+  await reply(p, { type: 'broken_down', id: (await lastSent(p, 'break_down')).id, sentences: Array(8).fill(BREAKDOWN[0]) });
+  assert.ok(Math.abs((await view()).breakdown) < 2, JSON.stringify(await view()));
+  // Esc goes back to the text, then discards it.
+  await p.keyboard.press('Escape');
+  assert.match(await source(p).inputValue(), /end!$/);
+  await p.keyboard.press('Escape');
+  assert.equal(await box(p).isVisible(), false);
+  await p.keyboard.press('Meta+e');
+  assert.equal(await source(p).inputValue(), '');
+  assert.deepEqual(errors, []);
 });
 
 test('translate buffer works by touch and stays inside a phone screen', async t => {

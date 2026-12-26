@@ -23,7 +23,7 @@ use config::{Dimension, DimensionContext};
 use mux::pane::{Pane, PaneId};
 use mux::Mux;
 use smol::Timer;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,15 +34,16 @@ use wezterm_term::color::SrgbaTuple;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 use window::color::LinearRgba;
 use window::{
-    Clipboard, DeadKeyStatus, Modifiers, PhysKeyCode, Point, RawKeyEvent, Rect, Size, WindowOps,
+    Clipboard, DeadKeyStatus, Modifiers, PhysKeyCode, Point, RawKeyEvent, Rect, RectF, Size,
+    WindowOps,
 };
 
 pub const EVENT_NAME: &str = "kaku-translate-input";
 
 /// Width of the language tag column, in cells.
 const TAG_COLS: usize = 4;
-/// Rows one text field may take before it scrolls around the cursor.
-const MAX_FIELD_ROWS: usize = 6;
+/// Rows the box may always take, as far as the pane has them.
+const MIN_BOX_ROWS: usize = 8;
 /// Cells between two chunks of a breakdown.
 const CHUNK_GAP: usize = 2;
 /// Enter follows the paste as its own event, late enough that a program
@@ -315,8 +316,7 @@ struct State {
     english: Editor,
     phase: Phase,
     breakdown: Breakdown,
-    /// First breakdown row shown when they do not all fit.
-    scroll: usize,
+    view: View,
     /// Why the last request or send did not go through.
     status: Option<String>,
     /// A `/` closed the buffer. The rest of a text committed in one piece
@@ -331,7 +331,7 @@ impl State {
             english: Editor::default(),
             phase: Phase::Compose,
             breakdown: Breakdown::None,
-            scroll: 0,
+            view: View::new(),
             status: None,
             handed_over: false,
         }
@@ -353,6 +353,7 @@ impl State {
 
     /// Editing a text makes an answer about it stale.
     fn text_changed(&mut self) {
+        self.view.anchor = Anchor::Cursor;
         self.status = None;
         self.breakdown = Breakdown::None;
         if matches!(self.phase, Phase::Translating { .. }) {
@@ -409,6 +410,7 @@ impl State {
             Ok(english) => {
                 self.english = Editor::new(english);
                 self.phase = Phase::Review;
+                self.view.anchor = Anchor::English;
                 self.breakdown = Breakdown::None;
             }
             Err(message) => {
@@ -424,10 +426,16 @@ impl State {
         if self.phase != Phase::Review {
             return Action::None;
         }
-        self.scroll = 0;
         self.status = None;
         match &mut self.breakdown {
-            Breakdown::Ready { shown, .. } => *shown = !*shown,
+            Breakdown::Ready { shown, .. } => {
+                *shown = !*shown;
+                self.view.anchor = if *shown {
+                    Anchor::Breakdown
+                } else {
+                    Anchor::English
+                };
+            }
             Breakdown::Loading { .. } => self.breakdown = Breakdown::None,
             Breakdown::None => {
                 let english = translate_input::sanitize(&self.english.text);
@@ -455,7 +463,8 @@ impl State {
                 self.breakdown = Breakdown::Ready {
                     sentences,
                     shown: true,
-                }
+                };
+                self.view.anchor = Anchor::Breakdown;
             }
             Err(message) => {
                 self.breakdown = Breakdown::None;
@@ -489,15 +498,18 @@ impl State {
             (KeyCode::Enter, KeyModifiers::ALT) => return Self::send(&self.source),
             (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::SUPER) => self.insert("\n"),
             (KeyCode::Tab, KeyModifiers::NONE) => return self.toggle_breakdown(),
-            (KeyCode::PageUp, KeyModifiers::NONE) => self.scroll = self.scroll.saturating_sub(4),
-            // Drawing clamps it to the last row that has something below.
-            (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll += 4,
+            (KeyCode::PageUp, KeyModifiers::NONE) => self.view.scroll_by(-self.view.page()),
+            (KeyCode::PageDown, KeyModifiers::NONE) => self.view.scroll_by(self.view.page()),
             (KeyCode::Escape, KeyModifiers::NONE) => {
                 if self.phase == Phase::Compose {
+                    // Leaving with Esc discards the text. Other ways out, such
+                    // as switching tabs, keep it as the pane's draft.
+                    self.source = Editor::default();
                     return Action::Close;
                 }
                 self.breakdown = Breakdown::None;
                 self.phase = Phase::Compose;
+                self.view.anchor = Anchor::Cursor;
             }
             // An empty buffer has nothing to delete, so Backspace leaves it.
             (KeyCode::Backspace, KeyModifiers::NONE)
@@ -505,11 +517,11 @@ impl State {
             {
                 return Action::Close
             }
-            _ => {
-                if self.editor_mut().key(key, mods) == Some(true) {
-                    self.text_changed();
-                }
-            }
+            _ => match self.editor_mut().key(key, mods) {
+                Some(true) => self.text_changed(),
+                Some(false) => self.view.anchor = Anchor::Cursor,
+                None => {}
+            },
         }
         Action::None
     }
@@ -517,10 +529,10 @@ impl State {
     fn hints(&self) -> &'static str {
         match &self.phase {
             Phase::Compose if translate_input::is_plain_command(self.source.text.trim()) => {
-                "Enter send as typed   Shift+Enter new line   Esc close"
+                "Enter send as typed   Shift+Enter new line   Esc discard"
             }
             Phase::Compose => {
-                "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc close"
+                "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc discard"
             }
             Phase::Translating { .. } => "Translating…   Esc cancel",
             Phase::Review => match self.breakdown {
@@ -615,12 +627,98 @@ fn cursor_row(rows: &[(usize, usize)], cursor: usize) -> usize {
         .unwrap_or(rows.len().saturating_sub(1))
 }
 
-fn visible_rows(total: usize, cursor_row: Option<usize>) -> std::ops::Range<usize> {
-    let count = total.min(MAX_FIELD_ROWS);
-    let start = cursor_row
-        .map_or(0, |row| (row + 1).saturating_sub(count))
-        .min(total - count);
-    start..start + count
+/// Rows the box may take of the `fits` its pane has. Long text leaves the
+/// program's last output in sight; a breakdown may use the whole pane.
+fn box_rows(fits: usize, breakdown: bool) -> usize {
+    if breakdown {
+        fits
+    } else {
+        (fits * 2 / 3).max(fits.min(MIN_BOX_ROWS))
+    }
+}
+
+/// Where the parts of the body start, in rows.
+struct Layout {
+    total: usize,
+    cursor: usize,
+    english: usize,
+    breakdown: usize,
+}
+
+/// What the view keeps in sight until the user scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Cursor,
+    English,
+    Breakdown,
+    Free,
+}
+
+/// The part of the body on screen.
+#[derive(Debug)]
+struct View {
+    anchor: Anchor,
+    scroll: usize,
+    rows: usize,
+    total: usize,
+}
+
+impl View {
+    fn new() -> Self {
+        Self {
+            anchor: Anchor::Cursor,
+            scroll: 0,
+            rows: 0,
+            total: 0,
+        }
+    }
+
+    fn overflows(&self) -> bool {
+        self.total > self.rows
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        self.scroll..(self.scroll + self.rows).min(self.total)
+    }
+
+    /// Fits the body into `room` rows, one of which says there is more if
+    /// it does not fit.
+    fn place(&mut self, room: usize, layout: &Layout) {
+        self.total = layout.total;
+        self.rows = if layout.total <= room {
+            layout.total
+        } else {
+            room.saturating_sub(1).max(1)
+        };
+        self.scroll = match self.anchor {
+            Anchor::Cursor => self
+                .scroll
+                .min(layout.cursor)
+                .max((layout.cursor + 1).saturating_sub(self.rows)),
+            Anchor::English => layout.english,
+            // Under the English it explains, unless that leaves little of it.
+            Anchor::Breakdown if layout.breakdown - layout.english <= self.rows / 2 => {
+                layout.english
+            }
+            Anchor::Breakdown => layout.breakdown,
+            Anchor::Free => self.scroll,
+        }
+        .min(self.total - self.rows);
+    }
+
+    fn scroll_by(&mut self, rows: isize) {
+        if self.overflows() {
+            self.anchor = Anchor::Free;
+            self.scroll = self
+                .scroll
+                .saturating_add_signed(rows)
+                .min(self.total - self.rows);
+        }
+    }
+
+    fn page(&self) -> isize {
+        self.rows.saturating_sub(1).max(1) as isize
+    }
 }
 
 fn slice(text: &str, start: usize, end: usize) -> String {
@@ -678,8 +776,111 @@ fn blend(from: SrgbaTuple, to: SrgbaTuple, amount: f32) -> LinearRgba {
 
 pub struct TranslateInput {
     element: RefCell<Option<Vec<ComputedElement>>>,
+    /// Where the box was last drawn, in window pixels.
+    bounds: Cell<RectF>,
     pane_id: PaneId,
     state: RefCell<State>,
+}
+
+/// One text of the body, wrapped, with any composition in progress in it.
+struct Field {
+    tag: &'static str,
+    text: String,
+    rows: Vec<(usize, usize)>,
+    cursor: usize,
+    /// None while the text is not the one being edited.
+    cursor_row: Option<usize>,
+    preedit: std::ops::Range<usize>,
+    selected: bool,
+}
+
+impl Field {
+    /// `composing` is None for a text that is not being edited.
+    fn new(tag: &'static str, editor: &Editor, composing: Option<&str>, cols: usize) -> Self {
+        let mut text = editor.text.clone();
+        let mut cursor = editor.cursor;
+        let mut preedit = 0..0;
+        if let Some(composing) = composing.filter(|text| !text.is_empty()) {
+            if editor.all_selected {
+                text.clear();
+                cursor = 0;
+            }
+            let at = text
+                .char_indices()
+                .nth(cursor)
+                .map_or(text.len(), |(byte, _)| byte);
+            text.insert_str(at, composing);
+            preedit = cursor..cursor + composing.chars().count();
+            cursor = preedit.end;
+        }
+        let rows = wrap(&text, cols);
+        Self {
+            tag,
+            cursor_row: composing.map(|_| cursor_row(&rows, cursor)),
+            selected: editor.all_selected && composing == Some(""),
+            text,
+            rows,
+            cursor,
+            preedit,
+        }
+    }
+
+    /// The element for one row, and which of its children is the caret.
+    fn row(
+        &self,
+        row: usize,
+        label: &str,
+        font: &Rc<wezterm_font::LoadedFont>,
+        metrics: &RenderMetrics,
+        colors: &Colors,
+    ) -> (Element, Option<usize>) {
+        let (start, end) = self.rows[row];
+        let mut kids = vec![TranslateInput::text(
+            font,
+            format!("{label:<TAG_COLS$}"),
+            colors.muted,
+        )];
+        let mut caret_kid = None;
+        let caret = (self.cursor_row == Some(row)).then_some(self.cursor);
+        let mut cuts = vec![start, end];
+        cuts.extend(
+            [Some(self.preedit.start), Some(self.preedit.end), caret]
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|cut| (start..=end).contains(cut)),
+        );
+        cuts.sort_unstable();
+        cuts.dedup();
+        if caret == Some(start) {
+            caret_kid = Some(kids.len());
+            kids.push(TranslateInput::caret(font, metrics, colors.accent));
+        }
+        for pair in cuts.windows(2) {
+            let color = if self.preedit.contains(&pair[0]) {
+                colors.accent
+            } else if self.cursor_row.is_some() {
+                colors.text
+            } else {
+                colors.muted
+            };
+            let mut element =
+                TranslateInput::text(font, slice(&self.text, pair[0], pair[1]), color);
+            if self.selected {
+                element = element.colors(ElementColors {
+                    border: BorderColor::default(),
+                    bg: colors.text.into(),
+                    text: colors.background.into(),
+                });
+            }
+            kids.push(element);
+            if caret == Some(pair[1]) {
+                caret_kid = Some(kids.len());
+                kids.push(TranslateInput::caret(font, metrics, colors.accent));
+            }
+        }
+        (TranslateInput::row(font, kids), caret_kid)
+    }
 }
 
 impl TranslateInput {
@@ -890,90 +1091,21 @@ impl TranslateInput {
         };
 
         let mut state = self.state.borrow_mut();
-        let reviewing = matches!(state.phase, Phase::Review { .. });
-        let mut rows: Vec<Element> = vec![];
-        let mut caret_at = None;
-
-        let mut fields = vec![(
+        let reviewing = state.phase == Phase::Review;
+        let mut fields = vec![Field::new(
             Language::detect(&format!("{}{composing}", state.source.text)).tag(),
             &state.source,
-            !reviewing,
+            (!reviewing).then_some(composing.as_str()),
+            text_cols,
         )];
         if reviewing {
-            fields.push(("EN", &state.english, true));
+            fields.push(Field::new(
+                "EN",
+                &state.english,
+                Some(composing.as_str()),
+                text_cols,
+            ));
         }
-        for (tag, editor, active) in fields {
-            let mut text = editor.text.clone();
-            let mut cursor = editor.cursor;
-            let mut preedit = 0..0;
-            if active && !composing.is_empty() {
-                let shown = if editor.all_selected {
-                    text.clear();
-                    0
-                } else {
-                    cursor
-                };
-                let at = text
-                    .char_indices()
-                    .nth(shown)
-                    .map_or(text.len(), |(b, _)| b);
-                text.insert_str(at, &composing);
-                cursor = shown + composing.chars().count();
-                preedit = shown..cursor;
-            }
-            let wrapped = wrap(&text, text_cols);
-            let cursor_row = active.then(|| cursor_row(&wrapped, cursor));
-            for (nth, row) in visible_rows(wrapped.len(), cursor_row).enumerate() {
-                let (start, end) = wrapped[row];
-                let label = if nth == 0 { tag } else { "" };
-                let mut kids = vec![Self::text(
-                    &font,
-                    format!("{label:<TAG_COLS$}"),
-                    colors.muted,
-                )];
-                let caret = (cursor_row == Some(row)).then_some(cursor);
-                let mut cuts = vec![start, end];
-                cuts.extend(
-                    [Some(preedit.start), Some(preedit.end), caret]
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|cut| (start..=end).contains(cut)),
-                );
-                cuts.sort_unstable();
-                cuts.dedup();
-                if caret == Some(start) {
-                    caret_at = Some((rows.len(), kids.len()));
-                    kids.push(Self::caret(&font, &metrics, colors.accent));
-                }
-                for pair in cuts.windows(2) {
-                    let segment = slice(&text, pair[0], pair[1]);
-                    let selected = active && editor.all_selected && composing.is_empty();
-                    let color = if preedit.contains(&pair[0]) {
-                        colors.accent
-                    } else if active {
-                        colors.text
-                    } else {
-                        colors.muted
-                    };
-                    let mut element = Self::text(&font, segment, color);
-                    if selected {
-                        element = element.colors(ElementColors {
-                            border: BorderColor::default(),
-                            bg: colors.text.into(),
-                            text: colors.background.into(),
-                        });
-                    }
-                    kids.push(element);
-                    if caret == Some(pair[1]) {
-                        caret_at = Some((rows.len(), kids.len()));
-                        kids.push(Self::caret(&font, &metrics, colors.accent));
-                    }
-                }
-                rows.push(Self::row(&font, kids));
-            }
-        }
-
         let breakdown = Self::breakdown_rows(
             &font,
             &colors,
@@ -981,42 +1113,73 @@ impl TranslateInput {
             text_cols,
             cell_width,
         );
-        if !breakdown.is_empty() {
-            let used = rows.len()
-                + state
-                    .status
-                    .iter()
-                    .map(|status| wrap(status, text_cols).len())
-                    .sum::<usize>()
-                + wrap(state.hints(), text_cols).len();
-            // An underlined verb makes its row one pixel taller.
-            let height = bottom - top - 2.0 * pad_y - 2.0;
-            let fits = ((height / (cell_height + 1.0)) as usize)
-                .saturating_sub(used)
-                .max(1);
-            let total = breakdown.len();
-            if total <= fits {
-                state.scroll = 0;
-                rows.extend(breakdown);
-            } else {
-                // One row says there is more.
-                let count = fits.saturating_sub(1).max(1);
-                state.scroll = state.scroll.min(total - count);
-                rows.extend(breakdown.into_iter().skip(state.scroll).take(count));
-                rows.push(Self::row(
-                    &font,
-                    vec![Self::text(
-                        &font,
-                        format!(
-                            "{:TAG_COLS$}{}-{} of {total}   PgUp/PgDn scroll",
-                            "",
-                            state.scroll + 1,
-                            state.scroll + count
-                        ),
-                        colors.muted,
-                    )],
-                ));
+
+        // The source, the English and the breakdown scroll as one body; the
+        // status and the hints under them always show.
+        let active = fields.len() - 1;
+        let active_start: usize = fields[..active].iter().map(|f| f.rows.len()).sum();
+        let text_rows = active_start + fields[active].rows.len();
+        let layout = Layout {
+            total: text_rows + breakdown.len(),
+            cursor: active_start + fields[active].cursor_row.unwrap_or(0),
+            english: active_start,
+            breakdown: text_rows,
+        };
+        let footer = state
+            .status
+            .iter()
+            .map(|status| wrap(status, text_cols).len())
+            .sum::<usize>()
+            + wrap(state.hints(), text_cols).len();
+        // An underlined verb makes its row one pixel taller.
+        let height = bottom - top - 2.0 * pad_y - 2.0;
+        let fits = (height / (cell_height + 1.0)) as usize;
+        let room = box_rows(fits, !breakdown.is_empty()).saturating_sub(footer);
+        state.view.place(room, &layout);
+        let shown = state.view.range();
+
+        let mut rows: Vec<Element> = vec![];
+        let mut caret_at = None;
+        let mut first = 0;
+        for field in &fields {
+            let last = first + field.rows.len();
+            for at in shown.start.max(first)..shown.end.min(last) {
+                // The first row in sight carries the language tag.
+                let label = if at == shown.start.max(first) {
+                    field.tag
+                } else {
+                    ""
+                };
+                let (row, caret) = field.row(at - first, label, &font, &metrics, &colors);
+                if let Some(kid) = caret {
+                    caret_at = Some((rows.len(), kid));
+                }
+                rows.push(row);
             }
+            first = last;
+        }
+        rows.extend(
+            breakdown
+                .into_iter()
+                .enumerate()
+                .filter(|(at, _)| shown.contains(&(text_rows + at)))
+                .map(|(_, row)| row),
+        );
+        if state.view.overflows() {
+            rows.push(Self::row(
+                &font,
+                vec![Self::text(
+                    &font,
+                    format!(
+                        "{:TAG_COLS$}{}-{} of {}   Scroll or PgUp/PgDn for more",
+                        "",
+                        shown.start + 1,
+                        shown.end,
+                        layout.total
+                    ),
+                    colors.muted,
+                )],
+            ));
         }
 
         let mut line = |text: &str, color: LinearRgba| {
@@ -1077,6 +1240,7 @@ impl TranslateInput {
         )?;
         let y = (bottom - computed.bounds.height()).max(top).round();
         computed.translate(euclid::vec2(0.0, y - computed.bounds.min_y()));
+        self.bounds.set(computed.bounds);
 
         if let Some(caret) = caret_at.and_then(|(row, kid)| {
             let row = Self::child(&computed, row)?;
@@ -1279,14 +1443,28 @@ impl Modal for TranslateInput {
     }
 
     fn mouse_event(&self, event: MouseEvent, term_window: &mut TermWindow) -> anyhow::Result<()> {
-        // Clicks must not lose what was typed, but the reply above the
-        // buffer still has to scroll while writing the next message.
-        if matches!(event.kind, wezterm_term::MouseEventKind::Press)
-            && matches!(
-                event.button,
-                wezterm_term::MouseButton::WheelUp(_) | wezterm_term::MouseButton::WheelDown(_)
-            )
-        {
+        // Clicks must not lose what was typed. The wheel scrolls a buffer that
+        // does not fit, and elsewhere the reply above it, which still has to
+        // scroll while writing the next message.
+        let rows = match event.button {
+            wezterm_term::MouseButton::WheelUp(rows) => -(rows as isize),
+            wezterm_term::MouseButton::WheelDown(rows) => rows as isize,
+            _ => return Ok(()),
+        };
+        if matches!(event.kind, wezterm_term::MouseEventKind::Press) {
+            let over = term_window
+                .mouse
+                .current_mouse_event
+                .as_ref()
+                .is_some_and(|event| {
+                    let (x, y) = (event.coords.x as f32, event.coords.y as f32);
+                    self.bounds.get().contains(euclid::point2(x, y))
+                });
+            if over && self.state.borrow().view.overflows() {
+                self.state.borrow_mut().view.scroll_by(rows);
+                term_window.invalidate_modal();
+                return Ok(());
+            }
             if let Some(pane) = Mux::get().get_pane(self.pane_id) {
                 if !pane.is_alt_screen_active() {
                     term_window.scroll_by_current_event_wheel_delta(&pane)?;
@@ -1339,6 +1517,7 @@ impl TermWindow {
         let draft = self.pane_state(pane_id).translate_draft.clone();
         self.set_modal(Rc::new(TranslateInput {
             element: RefCell::new(None),
+            bounds: Cell::new(RectF::default()),
             pane_id,
             state: RefCell::new(State::new(draft)),
         }));
@@ -1405,7 +1584,10 @@ impl TermWindow {
     /// Called for every composition change, before it is drawn.
     pub(super) fn translate_input_composition_changed(&mut self) {
         if let Some(modal) = self.get_modal() {
-            if modal.downcast_ref::<TranslateInput>().is_some() {
+            if let Some(input) = modal.downcast_ref::<TranslateInput>() {
+                if *self.composition_status() != DeadKeyStatus::None {
+                    input.state.borrow_mut().view.anchor = Anchor::Cursor;
+                }
                 self.invalidate_modal();
             }
             return;
@@ -1592,6 +1774,8 @@ mod tests {
         assert_eq!(state.key(KeyCode::Escape, NONE), Action::None);
         assert_eq!(state.editor().text, "直して");
         assert_eq!(state.key(KeyCode::Escape, NONE), Action::Close);
+        // Leaving discards the text, so no draft of it is kept.
+        assert_eq!(state.source.text, "");
     }
 
     #[test]
@@ -1732,9 +1916,86 @@ mod tests {
         let rows = wrap("abcdef", 3);
         assert_eq!(cursor_row(&rows, 3), 1);
         assert_eq!(cursor_row(&rows, 6), 1);
-        assert_eq!(visible_rows(20, Some(19)), 14..20);
-        assert_eq!(visible_rows(20, Some(0)), 0..6);
-        assert_eq!(visible_rows(2, None), 0..2);
+
+        let mut view = View::new();
+        let mut layout = Layout {
+            total: 20,
+            cursor: 19,
+            english: 0,
+            breakdown: 20,
+        };
+        // One of the seven rows is the one that says there is more.
+        view.place(7, &layout);
+        assert_eq!(view.range(), 14..20);
+        // Moving up inside the view does not scroll it.
+        layout.cursor = 15;
+        view.place(7, &layout);
+        assert_eq!(view.range(), 14..20);
+        layout.cursor = 0;
+        view.place(7, &layout);
+        assert_eq!(view.range(), 0..6);
+        view.place(20, &layout);
+        assert_eq!(view.range(), 0..20);
+        assert!(!view.overflows());
+        // Too small a pane still shows something.
+        view.place(0, &layout);
+        assert_eq!(view.range(), 0..1);
+    }
+
+    #[test]
+    fn long_text_scrolls_until_it_is_edited() {
+        let mut state = State::new("行\n".repeat(30));
+        let layout = |cursor| Layout {
+            total: 31,
+            cursor,
+            english: 0,
+            breakdown: 31,
+        };
+        state.view.place(11, &layout(30));
+        assert_eq!(state.view.range(), 21..31);
+        state.key(KeyCode::PageUp, NONE);
+        state.view.place(11, &layout(30));
+        assert_eq!(state.view.range(), 12..22);
+        state.view.scroll_by(-100);
+        assert_eq!(state.view.range(), 0..10);
+        state.view.scroll_by(100);
+        assert_eq!(state.view.range(), 21..31);
+        state.view.scroll_by(-5);
+        type_text(&mut state, "a");
+        state.view.place(11, &layout(30));
+        assert_eq!(state.view.range(), 21..31);
+        // Text that fits has nowhere to go.
+        state.view.place(40, &layout(30));
+        state.key(KeyCode::PageUp, NONE);
+        assert_eq!(state.view.anchor, Anchor::Cursor);
+    }
+
+    #[test]
+    fn review_starts_at_the_english_and_its_breakdown() {
+        let mut state = State::new("直して".to_string());
+        let request = translate(&mut state);
+        state.finish(request, Ok("Fix it".to_string()));
+        let mut layout = Layout {
+            total: 50,
+            cursor: 44,
+            english: 20,
+            breakdown: 50,
+        };
+        state.view.place(11, &layout);
+        assert_eq!(state.view.range(), 20..30);
+        let request = break_down(&mut state, "Fix it");
+        state.finish_breakdown(request, Ok(vec![sentence()]));
+        layout.total = 70;
+        state.view.place(11, &layout);
+        assert_eq!(state.view.range(), 50..60);
+        // Short English stays in sight above its breakdown.
+        layout.breakdown = 22;
+        state.view.place(11, &layout);
+        assert_eq!(state.view.range(), 20..30);
+        assert_eq!(box_rows(30, false), 20);
+        assert_eq!(box_rows(30, true), 30);
+        assert_eq!(box_rows(9, false), 8);
+        assert_eq!(box_rows(5, false), 5);
     }
 
     #[test]
