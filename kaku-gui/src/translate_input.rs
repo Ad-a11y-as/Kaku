@@ -125,10 +125,11 @@ fn explain_language(source: &str) -> String {
     }
 }
 
-/// A slash command or `!` shell escape already in ASCII has nothing to
-/// translate and must reach the program as typed.
+/// A slash command reaches the program as typed, whatever language its
+/// arguments are in. So does a `!` shell escape, unless it is not ASCII: that
+/// is more likely a sentence.
 pub(crate) fn is_plain_command(text: &str) -> bool {
-    text.is_ascii() && text.starts_with(['/', '!'])
+    text.starts_with('/') || (text.is_ascii() && text.starts_with('!'))
 }
 
 fn messages(source: &str) -> Vec<ApiMessage> {
@@ -329,7 +330,9 @@ mod tests {
         assert!(is_plain_command("/help"));
         assert!(is_plain_command("/model opus"));
         assert!(is_plain_command("!ls -la"));
-        assert!(!is_plain_command("/review 帮我看下这个改动"));
+        assert!(is_plain_command("/review 帮我看下这个改动"));
+        assert!(!is_plain_command("!修复"));
+        assert!(!is_plain_command("修复 /tmp"));
         assert!(!is_plain_command("fix it"));
     }
 

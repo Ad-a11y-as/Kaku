@@ -5,8 +5,12 @@
 //!
 //! Cmd+E opens it and turns it on for that pane. While it is on and an agent
 //! CLI is in the foreground, starting an input method composition opens it
-//! too. Plain keys always go straight to the program, so agent menus, slash
-//! commands and shortcuts need no special handling here.
+//! too. Plain keys always go straight to the program, so agent menus and
+//! shortcuts need no special handling here.
+//!
+//! A slash command is never translated: `/` typed into an empty buffer closes
+//! it and goes to the program, whose own command menu then opens, and a
+//! composition on a line that began with `/` does not open the buffer.
 
 use crate::termwindow::box_model::*;
 use crate::termwindow::modal::Modal;
@@ -46,6 +50,64 @@ const CHUNK_GAP: usize = 2;
 const SUBMIT_DELAY: Duration = Duration::from_millis(60);
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// What was typed straight into a pane since its last submit. The program owns
+/// the real line, so this only has to answer whether it began with `/`.
+#[derive(Debug, Default)]
+pub(super) struct TypedLine {
+    chars: usize,
+    command: bool,
+}
+
+impl TypedLine {
+    fn push(&mut self, c: char) {
+        if self.chars == 0 {
+            self.command = c == '/';
+        }
+        self.chars += 1;
+    }
+
+    /// Leaves at most `chars` characters of the line.
+    fn shorten(&mut self, chars: usize) {
+        self.chars = self.chars.min(chars);
+        self.command &= self.chars > 0;
+    }
+
+    pub(super) fn key(&mut self, key: KeyCode, mods: KeyModifiers) {
+        const CTRL: KeyModifiers = KeyModifiers::CTRL;
+        match (key, mods.remove_positional_mods()) {
+            (KeyCode::Enter | KeyCode::Escape, KeyModifiers::NONE)
+            | (KeyCode::Char('c' | 'C' | 'u' | 'U'), CTRL) => self.shorten(0),
+            // With a modifier, agents take Enter as a line break.
+            (KeyCode::Enter, _) => self.push('\n'),
+            // How long the deleted word was is unknown.
+            (KeyCode::Backspace, KeyModifiers::ALT) | (KeyCode::Char('w' | 'W'), CTRL) => {
+                self.shorten(1)
+            }
+            (KeyCode::Backspace, _) => self.shorten(self.chars.saturating_sub(1)),
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.text(&c.to_string())
+            }
+            _ => {}
+        }
+    }
+
+    /// Text or control bytes sent as a string. Escape sequences move the
+    /// cursor and type nothing.
+    pub(super) fn text(&mut self, text: &str) {
+        if text.starts_with('\u{1b}') {
+            return;
+        }
+        for c in text.chars() {
+            match c {
+                '\r' | '\u{3}' | '\u{15}' => self.shorten(0),
+                '\u{8}' | '\u{7f}' => self.shorten(self.chars.saturating_sub(1)),
+                c if c == '\n' || !c.is_control() => self.push(c),
+                _ => {}
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Editor {
@@ -242,6 +304,8 @@ enum Action {
         source: String,
     },
     Send(String),
+    /// Close the buffer and type this into the program instead.
+    Type(char),
     Close,
 }
 
@@ -255,6 +319,9 @@ struct State {
     scroll: usize,
     /// Why the last request or send did not go through.
     status: Option<String>,
+    /// A `/` closed the buffer. The rest of a text committed in one piece
+    /// still arrives here and has to follow it.
+    handed_over: bool,
 }
 
 impl State {
@@ -266,6 +333,7 @@ impl State {
             breakdown: Breakdown::None,
             scroll: 0,
             status: None,
+            handed_over: false,
         }
     }
 
@@ -408,6 +476,15 @@ impl State {
 
     fn key(&mut self, key: KeyCode, mods: KeyModifiers) -> Action {
         match (key, mods) {
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                if self.handed_over
+                    || (c == '/'
+                        && self.phase == Phase::Compose
+                        && self.source.text.is_empty()) =>
+            {
+                self.handed_over = true;
+                return Action::Type(c);
+            }
             (KeyCode::Enter, KeyModifiers::NONE) => return self.submit(),
             (KeyCode::Enter, KeyModifiers::ALT) => return Self::send(&self.source),
             (KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::SUPER) => self.insert("\n"),
@@ -439,6 +516,9 @@ impl State {
 
     fn hints(&self) -> &'static str {
         match &self.phase {
+            Phase::Compose if translate_input::is_plain_command(self.source.text.trim()) => {
+                "Enter send as typed   Shift+Enter new line   Esc close"
+            }
             Phase::Compose => {
                 "Enter translate   Shift+Enter new line   Opt+Enter send original   Esc close"
             }
@@ -612,6 +692,22 @@ impl TranslateInput {
         match action {
             Action::None => {}
             Action::Close => term_window.cancel_modal(),
+            Action::Type(c) => {
+                term_window.cancel_modal();
+                let Some(pane) = Mux::get().get_pane(self.pane_id) else {
+                    return;
+                };
+                match term_window.send_terminal_input_key(
+                    &pane,
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                    true,
+                    None,
+                ) {
+                    Ok(()) => term_window.maybe_scroll_to_bottom_for_input(&pane),
+                    Err(err) => log::error!("translate input: {err:#}"),
+                }
+            }
             Action::Translate { request, source } => self.run(
                 term_window,
                 move || translate_input::translate(&source),
@@ -684,7 +780,11 @@ impl TranslateInput {
         let result = pane.send_paste(text);
         term_window.finish_terminal_input(&pane, result)?;
 
-        term_window.pane_state(self.pane_id).translate_draft.clear();
+        {
+            let mut state = term_window.pane_state(self.pane_id);
+            state.translate_draft.clear();
+            state.typed_line = TypedLine::default();
+        }
         term_window.cancel_modal();
         term_window.maybe_scroll_to_bottom_for_input(&pane);
 
@@ -1323,7 +1423,7 @@ impl TermWindow {
         let pane_id = pane.pane_id();
         {
             let state = self.pane_state(pane_id);
-            if !state.translate_armed || state.overlay.is_some() {
+            if !state.translate_armed || state.overlay.is_some() || state.typed_line.command {
                 return;
             }
         }
@@ -1509,6 +1609,72 @@ mod tests {
         let mut state = State::new("  \n ".to_string());
         assert_eq!(state.key(KeyCode::Enter, NONE), Action::None);
         assert_eq!(state.key(KeyCode::Enter, KeyModifiers::ALT), Action::None);
+    }
+
+    #[test]
+    fn a_slash_in_an_empty_buffer_goes_to_the_program() {
+        let mut state = State::new(String::new());
+        assert_eq!(state.key(KeyCode::Char('/'), NONE), Action::Type('/'));
+        // The rest of a text committed together with it follows.
+        assert_eq!(state.key(KeyCode::Char('看'), NONE), Action::Type('看'));
+        assert_eq!(state.source.text, "");
+
+        let mut state = State::new(String::new());
+        type_text(&mut state, "看 /tmp");
+        translate(&mut state);
+
+        // Pasted, it stays in the buffer and is sent untranslated.
+        let mut state = State::new(String::new());
+        state.insert("/review 帮我看下");
+        assert!(state.hints().starts_with("Enter send as typed"));
+        assert_eq!(
+            state.key(KeyCode::Enter, NONE),
+            Action::Send("/review 帮我看下".to_string())
+        );
+    }
+
+    #[test]
+    fn typed_line_knows_a_slash_command() {
+        const CTRL: KeyModifiers = KeyModifiers::CTRL;
+        let typed = |text: &str| {
+            let mut line = TypedLine::default();
+            for c in text.chars() {
+                line.key(KeyCode::Char(c), NONE);
+            }
+            line
+        };
+        assert!(typed("/rev").command);
+        assert!(!typed("a/b").command);
+
+        // Leaving the line, by any of these, ends the command.
+        for (key, mods) in [
+            (KeyCode::Enter, NONE),
+            (KeyCode::Escape, NONE),
+            (KeyCode::Char('c'), CTRL),
+            (KeyCode::Char('u'), CTRL),
+        ] {
+            let mut line = typed("/rev");
+            line.key(key, mods);
+            assert!(!line.command, "{:?}", key);
+            line.key(KeyCode::Char('/'), NONE);
+            assert!(line.command, "{:?}", key);
+        }
+        let mut line = typed("/r");
+        line.key(KeyCode::Backspace, NONE);
+        assert!(line.command);
+        line.key(KeyCode::Backspace, NONE);
+        assert!(!line.command);
+
+        // Keys that type nothing or continue the message change nothing.
+        let mut line = typed("/review");
+        line.key(KeyCode::Tab, NONE);
+        line.key(KeyCode::LeftArrow, NONE);
+        line.key(KeyCode::Enter, KeyModifiers::SHIFT);
+        line.text("\u{1b}[1;2D");
+        line.text("看下");
+        assert!(line.command);
+        line.text("\u{15}");
+        assert!(!line.command);
     }
 
     #[test]

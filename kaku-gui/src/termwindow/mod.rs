@@ -853,6 +853,8 @@ pub struct PaneState {
     /// Translate Input is on: an input method composition over an agent CLI
     /// opens its buffer.
     translate_armed: bool,
+    /// Text typed into the program itself, to leave slash commands alone.
+    typed_line: translate_input::TypedLine,
     /// Unsent Translate Input text, kept while its buffer is closed.
     translate_draft: String,
 }
@@ -6908,6 +6910,12 @@ impl TermWindow {
             .writer()
             .write_all(bytes)
             .context("sending terminal input bytes");
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let mut state = self.pane_state(pane.pane_id());
+            if state.overlay.is_none() {
+                state.typed_line.text(text);
+            }
+        }
         if bytes.is_empty() {
             result
         } else {
@@ -6938,6 +6946,12 @@ impl TermWindow {
         };
 
         if is_down && !key.is_modifier() {
+            {
+                let mut state = self.pane_state(pane.pane_id());
+                if state.overlay.is_none() {
+                    state.typed_line.key(key, modifiers);
+                }
+            }
             self.finish_terminal_input(pane, result)
         } else {
             result

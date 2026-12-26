@@ -99,9 +99,9 @@ Press `Cmd + E` to write to the program in the active pane in any language and s
 2. Review the English under your text. Edit it in place if you want to. Press Tab to break it down: the sentence pattern, the verbs, and each part with its role and meaning in the language you wrote in. Press Tab again to hide it.
 3. Press Enter again to send the English and submit it. Esc goes back to your text.
 
-`Shift + Enter` inserts a newline, and `Opt + Enter` sends your original text untranslated. A slash command in plain English letters, such as `/help`, is sent as typed.
+`Shift + Enter` inserts a newline, and `Opt + Enter` sends your original text untranslated. Text that starts with `/` is never translated: typing `/` into the empty buffer closes it and hands the `/` to the program, so an agent's own command menu opens, and a command you paste, such as `/review` with a note in your language, is sent as typed.
 
-`Cmd + E` also turns Translate Input on for that pane: from then on, starting to type with an input method (Chinese, Japanese, Korean) while an agent CLI is running opens the buffer by itself. Plain keys still go straight to the agent, so its menus and shortcuts work as before. Press `Cmd + E` again with the buffer open to turn it off. Closing the buffer with Esc keeps your unsent text for the next time.
+`Cmd + E` also turns Translate Input on for that pane: from then on, starting to type with an input method (Chinese, Japanese, Korean) while an agent CLI is running opens the buffer by itself. Plain keys still go straight to the agent, so its menus and shortcuts work as before, and once a line starts with `/` an input method does not open the buffer until that line is sent or cleared. Press `Cmd + E` again with the buffer open to turn it off. Closing the buffer with Esc keeps your unsent text for the next time.
 
 Each translation sends the text in the buffer to the model you configured with a one-line instruction to translate it, and nothing else from the terminal. Pressing Tab sends the English in a second request; without it, no breakdown is requested. A breakdown comes from the model too, so it can mislabel a part. The buffer does not open at a local password prompt; over SSH, Kaku cannot detect one.
 

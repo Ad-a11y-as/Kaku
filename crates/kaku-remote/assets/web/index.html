@@ -604,11 +604,32 @@
   // Anything typed, from any key path (keyboard, the phone's key row,
   // paste), goes back to the live screen first, as on the Mac.
   const INPUT_TYPES = new Set(["key", "text", "paste", "submit"]);
+  // The counterpart of TypedLine in kaku-gui termwindow/translate_input.rs.
+  const trackTyped = (msg) => {
+    if (msg.type === "paste" || paneId === null) return;
+    const line = typedLines.get(paneId) || { chars: 0, command: false };
+    const shorten = (chars) => { line.chars = Math.max(0, Math.min(line.chars, chars)); line.command &&= line.chars > 0; };
+    const type = (text) => {
+      if (text.startsWith("\x1b")) return;
+      for (const c of text) {
+        if (c === "\r" || c === "\x03" || c === "\x15") shorten(0);
+        else if (c === "\b" || c === "\x7f") shorten(line.chars - 1);
+        else if (c === "\n" || c >= " ") { if (!line.chars++) line.command = c === "/"; }
+      }
+    };
+    if (msg.type === "submit") shorten(0);
+    else if (msg.type === "text") type(msg.data);
+    else if (msg.key === "Enter") { if (msg.ctrl || msg.alt || msg.shift) type("\n"); else shorten(0); }
+    else if (msg.key === "Escape" || (msg.ctrl && (msg.key === "c" || msg.key === "u"))) shorten(0);
+    else if ((msg.alt && msg.key === "Backspace") || (msg.ctrl && msg.key === "w")) shorten(1);
+    else if (msg.key === "Backspace") shorten(line.chars - 1);
+    typedLines.set(paneId, line);
+  };
   const send = (msg) => {
     const socket = ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     if (pendingPair) return;
-    if (INPUT_TYPES.has(msg.type)) { stopScrolling(); closePast(); takeBack(); }
+    if (INPUT_TYPES.has(msg.type)) { stopScrolling(); closePast(); takeBack(); trackTyped(msg); }
     // Zoom changes the pane's share of its tab. Let its next frame reclaim
     // our grid after the Mac has applied the zoom, even if our size is unchanged.
     if (msg.type === "zoom_pane" && msg.pane_id === paneId) claimed = "";
@@ -721,6 +742,9 @@
   let translatePane = null;
   const translateArmed = new Set();
   const translateDrafts = new Map();
+  // How much was typed straight into each pane since its last submit, and
+  // whether that began with "/": a slash command is never translated.
+  const typedLines = new Map();
   let translateKey = null;
   let translateField = () => null;
   let openTranslate = () => {}, closeTranslate = () => {}, toggleTranslate = () => {}, translateDropped = () => {};
@@ -2939,6 +2963,7 @@
     for (const id of snapshots.keys()) if (!livePanes.has(id)) snapshots.delete(id);
     for (const id of translateDrafts.keys()) if (!livePanes.has(id)) translateDrafts.delete(id);
     for (const id of translateArmed) if (!livePanes.has(id)) translateArmed.delete(id);
+    for (const id of typedLines.keys()) if (!livePanes.has(id)) typedLines.delete(id);
     attentionTabs = tabs.some((t) => (t.title || "").endsWith("\u2022"));
     renderStatus();
     if (followNewTab) {
@@ -3380,14 +3405,15 @@
   // An answer that never comes: the Mac's own request ends at 30 s.
   const TRANSLATE_WAIT = 45000;
   const SUBMIT_WAIT = 10000;
-  // A slash command or `!` escape in ASCII reaches the program as typed.
-  const isPlainCommand = (text) => /^[/!][\x00-\x7f]*$/.test(text);
+  // A slash command reaches the program as typed, and so does an ASCII `!` escape.
+  const isPlainCommand = (text) => /^(\/|![\x00-\x7f]*$)/.test(text);
   const languageTag = (text) => /[\u3041-\u30ff\uff66-\uff9f]/.test(text) ? "JA"
     : /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/.test(text) ? "KO"
     : /\p{Script=Han}/u.test(text) ? "ZH"
     : /[^\x00-\x7f]/.test(text.replace(/\P{L}/gu, "")) ? "--" : "EN";
   // Letters past the accented Latin ones, which a keyboard types directly.
   const takesTranslation = (data) => canTranslate && paneId !== null && translateArmed.has(paneId) &&
+    !typedLines.get(paneId)?.command && !data.startsWith("/") &&
     !!currentAgent() && /\p{L}/u.test(data.replace(/[\u0000-\u036f]/g, ""));
   const fitField = (field) => {
     field.style.height = "auto";
@@ -3406,6 +3432,10 @@
       translateAction(breakdown === null ? "Break down" : breakdown === "loading" ? "Cancel breakdown" : breakdownShown ? "Hide breakdown" : "Show breakdown", "Tab", toggleBreakdown),
       original,
       translateAction("Edit source", "Esc", backToSource),
+    ];
+    if (isPlainCommand(sourceEl.value.trim())) return [
+      translateAction("Send as typed", "↩", startTranslate, { main: true }),
+      translateAction("Close", "Esc", () => closeTranslate(true)),
     ];
     return [
       translateAction("Translate", "↩", startTranslate, { main: true }),
@@ -3601,7 +3631,17 @@
     else if (translatePhase === "sending") setPhase(translated ? "review" : "compose", SUBMIT_UNKNOWN);
     else if (breakdown === "loading") { dropBreakdown(); renderTranslate("The connection dropped"); }
   };
-  sourceEl.addEventListener("input", () => {
+  sourceEl.addEventListener("input", (ev) => {
+    // "/" typed into an empty buffer goes to the program, whose own command
+    // menu then opens. Focus moves here even on a phone, to keep its keyboard.
+    const text = sourceEl.value;
+    if (translatePhase === "compose" && ev.inputType === "insertText" && text.startsWith("/") && text === ev.data) {
+      sourceEl.value = "";
+      closeTranslate();
+      term.focus();
+      send({ type: "text", data: text });
+      return;
+    }
     // Editing the text makes an answer on its way stale.
     if (translatePhase === "translating") { translateRequest++; setPhase("compose"); }
     else renderTranslate();

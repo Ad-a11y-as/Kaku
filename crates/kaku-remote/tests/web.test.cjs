@@ -260,6 +260,35 @@ test('translate buffer takes input method text for an agent once it was opened t
   assert.deepEqual(errors, []);
 });
 
+test('translate buffer stays out of slash commands', async t => {
+  const { p, errors } = await translatePage(t);
+  const box = p.locator('#translate .box');
+  const commit = async text => { await p.evaluate(text => probe.term.input(text), text); };
+  await p.keyboard.press('Meta+e');
+  await p.keyboard.type('/');
+  assert.equal(await box.isVisible(), false);
+  await p.keyboard.type('rev ');
+  await commit('看下');
+  assert.equal(await box.isVisible(), false);
+  assert.equal((await sentOf(p, 'text')).map(m => m.data).join(''), '/rev 看下');
+  // Once the command is sent or deleted, input method text opens it again.
+  await p.keyboard.press('Enter');
+  await commit('修');
+  assert.equal(await source(p).inputValue(), '修');
+  await p.keyboard.press('Backspace');
+  await p.keyboard.press('Backspace');
+  assert.equal(await box.isVisible(), false);
+  await p.keyboard.type('/');
+  await p.keyboard.press('Backspace');
+  await commit('好');
+  assert.equal(await source(p).inputValue(), '好');
+  // Past the first character it is only a slash.
+  await p.keyboard.type('/');
+  assert.equal(await source(p).inputValue(), '好/');
+  assert.equal((await sentOf(p, 'translate')).length, 0);
+  assert.deepEqual(errors, []);
+});
+
 test('translate buffer leaves shells alone and is absent on a Mac that cannot translate', async t => {
   const { p } = await translatePage(t, {}, null);
   await p.keyboard.press('Meta+e');
@@ -301,10 +330,15 @@ test('translate buffer keeps the text when a translation, a send or the link fai
 test('translate buffer sends commands and originals untranslated, and keeps composing keys', async t => {
   const { p } = await translatePage(t);
   await p.keyboard.press('Meta+e');
-  await p.keyboard.type('/help');
+  // Pasted; "/" typed here goes to the program instead.
+  await source(p).evaluate(el => {
+    el.value = '/review 帮我看下';
+    el.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
+  });
+  assert.equal(await p.locator('#translate .actions .main').innerText(), 'Send as typed↩');
   await p.keyboard.press('Enter');
   const command = await lastSent(p, 'submit');
-  assert.equal(command.text, '/help');
+  assert.equal(command.text, '/review 帮我看下');
   await reply(p, { type: 'submitted', id: command.id });
   await p.keyboard.press('Meta+e');
   await p.keyboard.type('a');
